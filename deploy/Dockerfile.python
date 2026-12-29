@@ -1,0 +1,29 @@
+# Bastion Python package image: `bastion serve` runs the same Rust server as bastiond, loaded
+# through the Python bindings, with ONNX Runtime taken from the onnxruntime wheel.
+FROM rust:1-bookworm AS builder
+RUN apt-get update && apt-get install -y --no-install-recommends python3-venv python3-dev \
+    && rm -rf /var/lib/apt/lists/* \
+    && python3 -m venv /opt/maturin && /opt/maturin/bin/pip install --no-cache-dir "maturin>=1.7,<2"
+WORKDIR /build
+COPY rust /build/rust
+COPY python /build/python
+RUN cd python && /opt/maturin/bin/maturin build --release -o /wheels
+
+FROM python:3.12-slim AS runtime
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1
+WORKDIR /app
+COPY --from=builder /wheels /wheels
+RUN pip install --no-cache-dir /wheels/*.whl && rm -rf /wheels \
+    && groupadd --system bastion \
+    && useradd --system --gid bastion --home-dir /app --shell /usr/sbin/nologin bastion \
+    && chown -R bastion:bastion /app
+
+EXPOSE 8080 50051
+USER bastion
+
+HEALTHCHECK --interval=15s --timeout=3s --start-period=10s \
+  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz')" || exit 1
+
+ENTRYPOINT ["bastion", "serve", "--bundle", "/models/onnx", "--threads", "2", "--workers", "2"]

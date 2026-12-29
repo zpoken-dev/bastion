@@ -666,6 +666,64 @@ impl CompiledDetectors {
     }
 }
 
+/// Result of the deterministic exploit-syntax check.
+#[derive(Debug, Clone, Serialize)]
+pub struct SyntaxVerdict {
+    /// True when the lexers found auto-blockable exploit syntax.
+    pub hit: bool,
+    /// Short description of what matched; empty when nothing did.
+    pub evidence: String,
+    /// True when SQL keywords appeared only as natural-language prose.
+    pub sql_in_prose: bool,
+    /// Per-stage flags, in `STAGE_NAMES` order.
+    pub stage_flags: [f32; NUM_STAGES],
+}
+
+/// The model-free part of the engine: PII scrubbing, canonicalisation, surface detection and the
+/// exploit-syntax lexers. Cheap to build; used by the evals and the Python bindings.
+pub struct Detectors(CompiledDetectors);
+
+impl Default for Detectors {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Detectors {
+    pub fn new() -> Self {
+        Self(CompiledDetectors::new())
+    }
+
+    pub fn scrub_pii(&self, text: &str) -> String {
+        self.0.scrub_pii(text)
+    }
+
+    pub fn canonicalize(&self, raw: &str) -> String {
+        self.0.canonicalize(raw)
+    }
+
+    pub fn detect_surface(&self, canon: &str, hint: &str) -> String {
+        self.0.detect_surface(canon, hint)
+    }
+
+    pub fn check_syntax(
+        &self,
+        raw: &str,
+        canon: &str,
+        surface: &str,
+        route_expected_prose: bool,
+    ) -> SyntaxVerdict {
+        let (stage_flags, hit, evidence, sql_in_prose) =
+            self.0.check_syntax(raw, canon, surface, route_expected_prose);
+        SyntaxVerdict {
+            hit,
+            evidence,
+            sql_in_prose,
+            stage_flags,
+        }
+    }
+}
+
 struct EntitySlot {
     state_fp16: Vec<f16>,
     first_ts: f64,

@@ -10,8 +10,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from bastion.calibration import extract_log_template
-from bastion.syntax_verifier import is_sql_in_prose_context, verify_http_syntax
+from bastion.legacy.calibration import extract_log_template
+from bastion.legacy.syntax_verifier import is_sql_in_prose_context, verify_http_syntax
 
 CONTEXT_FEATURE_DIM = 40
 

@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 if TYPE_CHECKING:
-    from bastion.runtime import BastionDecision
+    from bastion.legacy.runtime import BastionDecision
 
 _ENV_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _VALID_FORMATS = {"ocsf", "decision", "slack", "pagerduty"}
@@ -527,7 +527,7 @@ class HookDispatcher:
         return self._emit_filtered(decision, only_hook=None, bypass_filters=False)
 
     def emit_test(self, hook_name: str | None = None, tenant_id: str = "default") -> dict[str, object]:
-        from bastion.runtime import BastionDecision
+        from bastion.legacy.runtime import BastionDecision
 
         now_ts = time.time()
         synthetic = BastionDecision(

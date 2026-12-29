@@ -191,33 +191,51 @@ def _build_utf8_boundary_bodies() -> list[tuple[str, bytes, bool]]:
 
 
 def run_eval(args: argparse.Namespace) -> dict[str, Any]:
-    if args.mode in {"syntax", "python"}:
+    if args.mode != "http":
         repo_python_src = Path(__file__).resolve().parents[1] / "python" / "src"
         if repo_python_src.exists() and str(repo_python_src) not in sys.path:
             sys.path.insert(0, str(repo_python_src))
 
     sidecar = None
     if args.mode == "python":
-        from bastion import BastionConfig, BastionSidecar, EventContextMeta
+        from bastion import Sidecar
+
+        native = Sidecar(args.bundle, precision=args.precision, threads=args.threads)
+    elif args.mode == "legacy-python":
+        from bastion.legacy import BastionConfig, BastionSidecar, EventContextMeta
 
         sidecar = BastionSidecar(
             BastionConfig(bundle_dir=args.bundle, precision=args.precision, intra_op_threads=args.threads)
         )
     elif args.mode == "syntax":
-        from bastion.canonicalizer import canonicalize_log
-        from bastion.syntax_verifier import verify_http_syntax
+        from bastion import Detectors
+
+        _det = Detectors()
+
+        def syntax_check(raw: str, route_expected_prose: bool = False) -> tuple[bool, str]:
+            v = _det.check(raw, route_expected_prose=route_expected_prose)
+            return v.hit, v.evidence
+    elif args.mode == "legacy-syntax":
+        from bastion.legacy.canonicalizer import canonicalize_log
+        from bastion.legacy.syntax_verifier import verify_http_syntax
+
+        def syntax_check(raw: str, route_expected_prose: bool = False) -> tuple[bool, str]:
+            v = verify_http_syntax(canonicalize_log(raw), raw_text=raw, route_expected_prose=route_expected_prose)
+            return bool(v.is_auto_blockable), v.evidence if v.is_auto_blockable else ""
 
     def score(raw: str, *, entity_id: str, surface: str = "http_waf", ts: float = 1_700_000_000.0, http_status: int | None = None) -> dict[str, Any]:
-        if args.mode == "syntax":
-            c = canonicalize_log(raw)
-            v = verify_http_syntax(c, raw_text=raw)
+        if args.mode in {"syntax", "legacy-syntax"}:
+            hit, evidence = syntax_check(raw)
             return {
-                "tier": "auto_block" if v.is_auto_blockable else "allow",
-                "syntax_hit": bool(v.is_auto_blockable),
-                "syntax_evidence": v.evidence if v.is_auto_blockable else "",
+                "tier": "auto_block" if hit else "allow",
+                "syntax_hit": hit,
+                "syntax_evidence": evidence,
                 "surface": surface,
             }
         if args.mode == "python":
+            n = native.score(raw, entity_id=entity_id, tenant_id="eval_web", surface=surface, ts=ts, http_status=http_status)
+            return {"tier": n.tier, "syntax_hit": n.syntax_hit, "syntax_evidence": n.syntax_evidence, "surface": n.surface}
+        if args.mode == "legacy-python":
             assert sidecar is not None
             d = sidecar.score_event(
                 raw,
@@ -288,7 +306,7 @@ def run_eval(args: argparse.Namespace) -> dict[str, Any]:
     # 4. Behavioral visitor stories & Cloud/Host parity (full sidecar modes: python / http)
     stories: dict[str, Any] = {}
     cloud_host: dict[str, Any] = {}
-    if args.mode in {"python", "http"}:
+    if args.mode in {"python", "legacy-python", "http"}:
         # 4a. Ordinary shopper (20 pages on 1 actor -> 0 auto_blocks, 0 incident_pages)
         shop_paths = [
             "/", "/assets/app.css", "/assets/app.js", "/category/shoes", "/product/1841?ref=home&id=1841",
@@ -381,7 +399,7 @@ def run_eval(args: argparse.Namespace) -> dict[str, Any]:
 
 def main() -> int:
     p = argparse.ArgumentParser(description="Run Bastion web, Envoy UTF-8, visitor, and Cloud/Host eval")
-    p.add_argument("--mode", choices=["syntax", "python", "http"], default="syntax")
+    p.add_argument("--mode", choices=["syntax", "python", "http", "legacy-syntax", "legacy-python"], default="syntax")
     p.add_argument("--bundle", default="models/bastion/onnx")
     p.add_argument("--precision", choices=["default", "int8"], default="default")
     p.add_argument("--threads", type=int, default=2)

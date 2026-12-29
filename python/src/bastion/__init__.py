@@ -1,27 +1,27 @@
-"""Bastion zero-PyTorch ONNX streaming security sidecar."""
+"""Bastion: streaming security classifier and Envoy authorization sidecar.
 
-from bastion.canonicalizer import canonicalize_log, scrub_pii
-from bastion.features import CONTEXT_FEATURE_DIM, EventContextMeta, OnlineBaselineTracker
-from bastion.hooks import AlertHook, CallbackHook, HookConfig, HookDispatcher, hmac_sha256_hex
-from bastion.runtime import BastionConfig, BastionDecision, BastionEngine, BastionSidecar, create_http_server
-from bastion.syntax_verifier import SyntaxVerdict, verify_http_syntax
+The engine is the Rust core, loaded as the `bastion._native` extension, so Python and the `bastiond`
+daemon make the same decisions. Derived from Alderson (Divergent Labs, Apache-2.0); see NOTICE.
+"""
+
+from bastion._native import __version__
+from bastion.sidecar import (
+    Decision,
+    Detectors,
+    Evidence,
+    Sidecar,
+    SyntaxVerdict,
+    find_onnxruntime_library,
+    serve,
+)
 
 __all__ = [
-    "CONTEXT_FEATURE_DIM",
-    "EventContextMeta",
-    "OnlineBaselineTracker",
-    "AlertHook",
-    "CallbackHook",
-    "HookConfig",
-    "HookDispatcher",
-    "BastionConfig",
-    "BastionDecision",
-    "BastionEngine",
-    "BastionSidecar",
+    "Decision",
+    "Detectors",
+    "Evidence",
+    "Sidecar",
     "SyntaxVerdict",
-    "canonicalize_log",
-    "create_http_server",
-    "hmac_sha256_hex",
-    "scrub_pii",
-    "verify_http_syntax",
+    "__version__",
+    "find_onnxruntime_library",
+    "serve",
 ]

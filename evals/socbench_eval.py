@@ -151,7 +151,7 @@ def split_protocol_b(units: list[SocUnit], seed: int = 42) -> tuple[list[SocUnit
 
 
 def flow_to_canonical(cols: dict[str, list[Any]], idx: int, unit: SocUnit) -> str:
-    from bastion.canonicalizer import canonicalize_log
+    from bastion.legacy.canonicalizer import canonicalize_log
 
     obj = {
         "protocol": cols["protocol"][idx],
@@ -328,7 +328,7 @@ def main() -> int:
             "confusion": {"tp": tp, "fp": fp, "fn": fn, "tn": tn},
         }
     else:
-        from bastion.runtime import BastionEngine
+        from bastion.legacy.runtime import BastionEngine
 
         eng = BastionEngine(args.bundle, precision=args.precision, intra_op_threads=4)
 

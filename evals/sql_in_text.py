@@ -2,8 +2,8 @@
 """SQL-in-text false-positive, attack-recall, and state-taint evaluation suite.
 
 Supports three execution modes:
-  1. --mode syntax  : Deterministic syntax verifier & prose guard (no model weights needed).
-  2. --mode python  : Full zero-PyTorch Python ONNX sidecar (BastionSidecar).
+  1. --mode syntax  : Deterministic syntax lexers & prose guard of the Rust core (no model weights needed).
+  2. --mode python  : Full engine through the Python bindings (bastion.Sidecar).
   3. --mode http    : Live HTTP sidecar (e.g. native Rust `bastiond` on /v1/score).
 """
 
@@ -77,13 +77,17 @@ def run_eval(args: argparse.Namespace) -> dict[str, Any]:
     taint_seq: dict[str, Any] = data["multi_turn_taint_sequence"]
 
     sidecar = None
-    if args.mode in {"syntax", "python"}:
+    if args.mode != "http":
         repo_python_src = Path(__file__).resolve().parents[1] / "python" / "src"
         if repo_python_src.exists() and str(repo_python_src) not in sys.path:
             sys.path.insert(0, str(repo_python_src))
 
     if args.mode == "python":
-        from bastion import BastionConfig, BastionSidecar, EventContextMeta
+        from bastion import Sidecar
+
+        native = Sidecar(args.bundle, precision=args.precision, threads=args.threads)
+    elif args.mode == "legacy-python":
+        from bastion.legacy import BastionConfig, BastionSidecar, EventContextMeta
 
         sidecar = BastionSidecar(
             BastionConfig(
@@ -93,8 +97,20 @@ def run_eval(args: argparse.Namespace) -> dict[str, Any]:
             )
         )
     elif args.mode == "syntax":
-        from bastion.canonicalizer import canonicalize_log
-        from bastion.syntax_verifier import verify_http_syntax
+        from bastion import Detectors
+
+        _det = Detectors()
+
+        def syntax_check(raw: str, route_expected_prose: bool = False) -> tuple[bool, str]:
+            v = _det.check(raw, route_expected_prose=route_expected_prose)
+            return v.hit, v.evidence
+    elif args.mode == "legacy-syntax":
+        from bastion.legacy.canonicalizer import canonicalize_log
+        from bastion.legacy.syntax_verifier import verify_http_syntax
+
+        def syntax_check(raw: str, route_expected_prose: bool = False) -> tuple[bool, str]:
+            v = verify_http_syntax(canonicalize_log(raw), raw_text=raw, route_expected_prose=route_expected_prose)
+            return bool(v.is_auto_blockable), v.evidence if v.is_auto_blockable else ""
 
     def evaluate_one(
         raw: str,
@@ -104,20 +120,36 @@ def run_eval(args: argparse.Namespace) -> dict[str, Any]:
         route_expected_prose: bool,
         ts: float,
     ) -> dict[str, Any]:
-        if args.mode == "syntax":
+        if args.mode in {"syntax", "legacy-syntax"}:
             t0 = time.perf_counter()
-            canon = canonicalize_log(raw)
-            v = verify_http_syntax(canon, raw_text=raw, route_expected_prose=route_expected_prose)
+            hit, evidence = syntax_check(raw, route_expected_prose)
             dt_ms = (time.perf_counter() - t0) * 1000.0
             return {
-                "tier": "auto_block" if v.is_auto_blockable else "allow",
-                "syntax_hit": bool(v.is_auto_blockable),
-                "syntax_evidence": v.evidence if v.is_auto_blockable else "",
+                "tier": "auto_block" if hit else "allow",
+                "syntax_hit": hit,
+                "syntax_evidence": evidence,
                 "base_score": 0.0,
                 "entity_score": 0.0,
                 "latency_ms": dt_ms,
             }
         if args.mode == "python":
+            d = native.score(
+                raw,
+                tenant_id="eval",
+                entity_id=entity_id,
+                ts=ts,
+                surface=surface,
+                route_expected_prose=route_expected_prose,
+            )
+            return {
+                "tier": d.tier,
+                "syntax_hit": d.syntax_hit,
+                "syntax_evidence": d.syntax_evidence,
+                "base_score": d.base_score,
+                "entity_score": d.entity_score,
+                "latency_ms": d.latency_ms,
+            }
+        if args.mode == "legacy-python":
             assert sidecar is not None
             dec = sidecar.score_event(
                 raw,
@@ -170,7 +202,7 @@ def run_eval(args: argparse.Namespace) -> dict[str, Any]:
         st = cat_stats[cat]
         st["total"] += 1
 
-        if args.mode != "syntax" and res["base_score"] >= 0.0:
+        if args.mode not in {"syntax", "legacy-syntax"} and res["base_score"] >= 0.0:
             st["raw_enc_pos"] += 1
             if is_attack:
                 raw_atk_pos += 1
@@ -242,7 +274,7 @@ def run_eval(args: argparse.Namespace) -> dict[str, Any]:
 
     report: dict[str, Any] = {
         "mode": args.mode,
-        "precision": args.precision if args.mode == "python" else None,
+        "precision": args.precision if args.mode in {"python", "legacy-python"} else None,
         "url": args.url if args.mode == "http" else None,
         "summary": {
             "total_cases": len(cases),
@@ -267,7 +299,7 @@ def run_eval(args: argparse.Namespace) -> dict[str, Any]:
             "final_attack_blocked": taint_final_blocked,
         },
         "raw_encoder_diagnostic": None
-        if args.mode == "syntax"
+        if args.mode in {"syntax", "legacy-syntax"}
         else {
             "benign_raw_base_score_ge_0": raw_ben_pos,
             "benign_raw_fpr": round(raw_ben_pos / max(1, benign_n), 6),
@@ -320,7 +352,7 @@ def _print_report(rep: dict[str, Any]) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run Bastion SQL-in-text false-positive and recall eval")
-    parser.add_argument("--mode", choices=["syntax", "python", "http"], default="syntax")
+    parser.add_argument("--mode", choices=["syntax", "python", "http", "legacy-syntax", "legacy-python"], default="syntax")
     parser.add_argument("--dataset", default=str(DEFAULT_DATASET))
     parser.add_argument("--bundle", default="models/bastion/onnx")
     parser.add_argument("--precision", choices=["default", "int8"], default="default")

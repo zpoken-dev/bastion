@@ -1,25 +1,35 @@
 [project]
 name = "bastion"
 version = "0.1.0"
-description = "Bastion zero-PyTorch ONNX streaming security sidecar runtime"
+description = "Bastion streaming security classifier and Envoy authorization sidecar (Rust engine with Python bindings)"
 readme = "README.md"
 license = { text = "Apache-2.0" }
-requires-python = ">=3.11"
+requires-python = ">=3.10"
 dependencies = [
-    "onnxruntime>=1.32.0",  # the v3 encoder is ONNX IR 14; older releases cannot load it
-    "tokenizers>=0.21.0,<0.24.0",
-    "numpy>=1.26.0",
-    "safetensors>=0.4.5",
+    # Only the shared library inside the wheel is used; the v3 encoder is ONNX IR 14, which
+    # older releases cannot load.
+    "onnxruntime>=1.32.0",
     "huggingface-hub>=0.27.0",
 ]
 
+[project.optional-dependencies]
+# The deprecated pure-Python engine in bastion.legacy.
+legacy = [
+    "tokenizers>=0.21.0,<0.24.0",
+    "numpy>=1.26.0",
+    "safetensors>=0.4.5",
+]
+
 [project.scripts]
-bastion-serve = "bastion.runtime:main"
+bastion = "bastion.cli:main"
+bastion-serve = "bastion.cli:serve_main"
 bastion-pull = "bastion.hub:main"
 
 [build-system]
-requires = ["hatchling"]
-build-backend = "hatchling.build"
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
 
-[tool.hatch.build.targets.wheel]
-packages = ["src/bastion"]
+[tool.maturin]
+manifest-path = "../rust/crates/bastion-py/Cargo.toml"
+python-source = "src"
+module-name = "bastion._native"

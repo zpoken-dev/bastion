@@ -27,12 +27,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install zero-PyTorch runtime & test dependencies
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build and install the Python package (Rust engine via maturin) with the legacy extra
         run: |
           python -m pip install --upgrade pip
-          pip install -e ./python pytest onnx
-      - name: Run unit tests (strict zero-PyTorch check)
-        run: pytest -v tests/test_sidecar.py
+          pip install "./python[legacy]" pytest onnx
+      - name: Run unit tests
+        run: pytest -v tests/
       - name: Verify ONNX Runtime contrib ops (CPU)
         run: |
           python - <<'PY'
@@ -75,7 +76,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: [rust, onnx]
+        image: [rust, python]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

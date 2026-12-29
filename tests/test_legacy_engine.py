@@ -16,17 +16,17 @@ from pathlib import Path
 
 import pytest
 
-from bastion.canonicalizer import canonicalize_log, scrub_pii
-from bastion.hooks import (
+from bastion.legacy.canonicalizer import canonicalize_log, scrub_pii
+from bastion.legacy.hooks import (
     HookConfig,
     HookDispatcher,
     expand_env_vars,
     format_payload,
     hmac_sha256_hex,
 )
-from bastion.calibration import AlertTier, EntityRiskAccumulator
-from bastion.runtime import BastionDecision, _is_loopback_peer, create_http_server
-from bastion.syntax_verifier import is_sql_in_prose_context, verify_http_syntax
+from bastion.legacy.calibration import AlertTier, EntityRiskAccumulator
+from bastion.legacy.runtime import BastionDecision, _is_loopback_peer, create_http_server
+from bastion.legacy.syntax_verifier import is_sql_in_prose_context, verify_http_syntax
 
 
 def _sample_decision(tier: str = "auto_block", surface: str = "http_waf", tenant: str = "acme", ts: float = 1000.0) -> BastionDecision:
@@ -268,7 +268,7 @@ sys.path.insert(0, {src_dir!r})
 sys.modules['torch'] = None
 sys.modules['transformers'] = None
 
-from bastion import BastionConfig, BastionSidecar, EventContextMeta, HookConfig
+from bastion.legacy import BastionConfig, BastionSidecar, EventContextMeta, HookConfig
 
 for prec in ('default', 'int8'):
     with tempfile.TemporaryDirectory() as td:

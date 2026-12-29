@@ -27,7 +27,7 @@ import numpy as np
 import onnxruntime as ort
 from tokenizers import Tokenizer
 
-from bastion.calibration import (
+from bastion.legacy.calibration import (
     AlertTier,
     EntityRiskAccumulator,
     StratumCalibrator,
@@ -37,15 +37,15 @@ from bastion.calibration import (
     extract_http_stratum,
     extract_log_template,
 )
-from bastion.canonicalizer import canonicalize_log
-from bastion.features import (
+from bastion.legacy.canonicalizer import canonicalize_log
+from bastion.legacy.features import (
     EventContextMeta,
     OnlineBaselineTracker,
     detect_surface,
     extract_target_id,
 )
-from bastion.hooks import AlertHook, CallbackHook, HookConfig, HookDispatcher
-from bastion.syntax_verifier import is_sql_in_prose_context, verify_http_syntax
+from bastion.legacy.hooks import AlertHook, CallbackHook, HookConfig, HookDispatcher
+from bastion.legacy.syntax_verifier import is_sql_in_prose_context, verify_http_syntax
 
 STAGE_NAMES: tuple[str, ...] = (
     "recon",

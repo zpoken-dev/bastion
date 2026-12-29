@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/bastion-core", "crates/bastiond"]
+members = ["crates/bastion-core", "crates/bastiond", "crates/bastion-py"]
 
 [workspace.package]
 version = "0.1.0"
