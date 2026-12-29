@@ -7,6 +7,9 @@ import os
 import subprocess
 import sys
 import threading
+import types
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -20,7 +23,7 @@ from alderson.hooks import (
     format_payload,
     hmac_sha256_hex,
 )
-from alderson.runtime import AldersonDecision
+from alderson.runtime import AldersonDecision, create_http_server
 from alderson.syntax_verifier import is_sql_in_prose_context, verify_http_syntax
 
 
@@ -399,3 +402,69 @@ def test_security_hardening_bypasses_and_hook_ssrf() -> None:
     slack = format_payload(dec, "slack")
     assert "&lt;https://evil.test|click&gt;" in str(slack["text"])
     assert "acme&amp;co" in str(slack["text"])
+
+
+class _StubSidecar:
+    """Just enough of AldersonSidecar for the HTTP layer; no model needed."""
+
+    def __init__(self, tier: str = "allow") -> None:
+        self.tier = tier
+        self.feedback_calls = 0
+
+    def score_event(self, raw: str, meta: object) -> object:
+        return types.SimpleNamespace(tier=self.tier)
+
+    def health(self) -> dict[str, object]:
+        return {"status": "ok"}
+
+    def prometheus_metrics(self) -> str:
+        return "alderson_events_total 0\n"
+
+    def hooks_status(self) -> dict[str, object]:
+        return {"configured": 0}
+
+    def emit_test_hook(self, hook_name: str | None = None, tenant_id: str = "default") -> dict[str, object]:
+        return {"status": "no_hooks_configured"}
+
+    def record_feedback(self, stratum: str, **kwargs: object) -> dict[str, object]:
+        self.feedback_calls += 1
+        return {"status": "recorded"}
+
+
+def _serve(stub: _StubSidecar, **kwargs: object) -> tuple[ThreadingHTTPServer, str]:
+    srv = create_http_server(stub, host="127.0.0.1", port=0, **kwargs)  # type: ignore[arg-type]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, f"http://127.0.0.1:{srv.server_address[1]}"
+
+
+def _call(url: str, method: str = "GET", body: bytes | None = None, headers: dict[str, str] | None = None):
+    req = urllib.request.Request(url, data=body, method=method, headers=headers or {})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return r.status, json.loads(r.read() or b"null"), dict(r.headers)
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read() or b"null"), dict(e.headers)
+
+
+def test_shadow_mode_never_denies_ext_authz_and_counts_would_blocks() -> None:
+    sqli = {"X-Original-Method": "GET", "X-Original-Uri": "/search?q=1'+UNION+SELECT+1--"}
+    srv, base = _serve(_StubSidecar("auto_block"))
+    try:
+        code, body, _ = _call(base + "/v1/envoy/ext_authz", "POST", b"", sqli)
+        assert code == 403 and body == {"tier": "auto_block", "blocked": True}
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    srv, base = _serve(_StubSidecar("auto_block"), shadow=True)
+    try:
+        for _ in range(2):
+            code, body, _ = _call(base + "/v1/envoy/ext_authz", "POST", b"", sqli)
+            assert code == 200 and body["blocked"] is False and body["would_block"] is True
+        with urllib.request.urlopen(base + "/metrics", timeout=5) as r:
+            prom = r.read().decode("utf-8")
+        assert "alderson_shadow_mode 1\n" in prom and "alderson_shadow_would_block_total 2\n" in prom
+        assert _call(base + "/healthz")[1]["enforcement"] == "shadow"
+    finally:
+        srv.shutdown()
+        srv.server_close()

@@ -26,7 +26,7 @@ use mimalloc::MiMalloc;
 use serde::Deserialize;
 
 use crate::engine::{percentiles, resolve_default_ort_dylib, AldersonSidecar, ScoreEventRequest};
-use crate::envoy_grpc::{build_envoy_raw_http, extract_xff_actor, EnvoyAuthzService};
+use crate::envoy_grpc::{build_envoy_raw_http, extract_xff_actor, Enforcement, EnvoyAuthzService};
 use crate::hooks::{HookConfig, HookDispatcher, HookKind, PayloadFormat};
 
 const MAX_BATCH_EVENTS: usize = 1024;
@@ -36,6 +36,7 @@ const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
 struct AppState {
     sidecar: Arc<AldersonSidecar>,
     trust_forwarded_headers: bool,
+    enforcement: Enforcement,
 }
 
 #[global_allocator]
@@ -104,6 +105,10 @@ struct Cli {
     /// Trust X-Forwarded-For leftmost hop and X-Tenant-Id / X-Actor-Id from upstream proxy
     #[arg(long, default_value_t = false)]
     trust_forwarded_headers: bool,
+    /// Observe-only rollout: score and alert as usual, but never deny in ext_authz.
+    /// Would-be denials are counted in alderson_shadow_would_block_total.
+    #[arg(long, default_value_t = false)]
+    shadow: bool,
 }
 
 #[derive(Deserialize)]
@@ -135,14 +140,23 @@ fn default_true() -> bool {
 }
 
 async fn healthz(State(st): State<AppState>) -> Json<serde_json::Value> {
-    Json(st.sidecar.health_json())
+    let mut health = st.sidecar.health_json();
+    if let Some(obj) = health.as_object_mut() {
+        obj.insert("enforcement".to_string(), serde_json::json!(st.enforcement.mode()));
+    }
+    Json(health)
 }
 
 async fn metrics(State(st): State<AppState>) -> Response {
+    let mut body = st.sidecar.prometheus_metrics();
+    if !body.is_empty() && !body.ends_with('\n') {
+        body.push('\n');
+    }
+    body.push_str(&st.enforcement.prometheus_lines());
     (
         StatusCode::OK,
         [("content-type", "text/plain; version=0.0.4; charset=utf-8")],
-        st.sidecar.prometheus_metrics(),
+        body,
     )
         .into_response()
 }
@@ -270,7 +284,8 @@ async fn envoy_http_authz(
     let sc = Arc::clone(&st.sidecar);
     match tokio::task::spawn_blocking(move || sc.score_event(&req)).await {
         Ok(Ok(dec)) => {
-            if dec.tier == "auto_block" {
+            let (deny, would_block) = st.enforcement.outcome(&dec.tier);
+            if deny {
                 // Omit internal scores, latency, and rule evidence from external 403 responses.
                 (
                     StatusCode::FORBIDDEN,
@@ -281,14 +296,15 @@ async fn envoy_http_authz(
                 )
                     .into_response()
             } else {
-                (
-                    StatusCode::OK,
-                    Json(serde_json::json!({
-                        "tier": dec.tier,
-                        "blocked": false,
-                    })),
-                )
-                    .into_response()
+                let mut body = serde_json::json!({
+                    "tier": dec.tier,
+                    "blocked": false,
+                });
+                if would_block {
+                    body["shadow"] = serde_json::json!(true);
+                    body["would_block"] = serde_json::json!(true);
+                }
+                (StatusCode::OK, Json(body)).into_response()
             }
         }
         Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
@@ -608,9 +624,11 @@ async fn main() -> Result<()> {
         sidecar.attach_hooks(dispatcher);
     }
 
+    let enforcement = Enforcement::new(cli.shadow);
     let app_state = AppState {
         sidecar: Arc::clone(&sidecar),
         trust_forwarded_headers: cli.trust_forwarded_headers,
+        enforcement: enforcement.clone(),
     };
     let app = Router::new()
         .route("/healthz", get(healthz))
@@ -626,20 +644,25 @@ async fn main() -> Result<()> {
 
     let http_addr = SocketAddr::from(([0, 0, 0, 0], cli.http_port));
     let grpc_addr = SocketAddr::from(([0, 0, 0, 0], cli.grpc_port));
-    let grpc_svc = EnvoyAuthzService::with_trust_forwarded(
+    let grpc_svc = EnvoyAuthzService::with_options(
         Arc::clone(&sidecar),
         cli.trust_forwarded_headers,
+        enforcement.clone(),
     );
 
     eprintln!(
-        "aldersond ({}, workers={}, threads={}, hooks={}) | HTTP={} | Envoy ext_authz gRPC={}",
+        "aldersond ({}, workers={}, threads={}, hooks={}) | HTTP={} | Envoy ext_authz gRPC={} | enforcement={}",
         cli.precision,
         cli.workers,
         cli.threads,
         sidecar.hooks_status_json()["configured"],
         http_addr,
-        grpc_addr
+        grpc_addr,
+        enforcement.mode(),
     );
+    if enforcement.shadow {
+        eprintln!("aldersond: shadow mode: ext_authz never denies; would-be denials are counted in alderson_shadow_would_block_total");
+    }
 
     let (shutdown_tx, mut shutdown_rx_http) = tokio::sync::watch::channel(false);
     let mut shutdown_rx_grpc = shutdown_tx.subscribe();

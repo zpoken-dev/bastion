@@ -88,8 +88,11 @@ cargo build --release --manifest-path rust/aldersond/Cargo.toml
   --threads 4 \
   --workers 1 \
   --http-port 8080 \
-  --grpc-port 50051
+  --grpc-port 50051 \
+  --shadow
 ```
+
+`--shadow` scores and alerts as usual but never denies a request, so you can watch what Alderson would block before turning enforcement on. Drop the flag to enforce. See [Operating safely](#operating-safely).
 
 ### 3. Score events
 
@@ -104,7 +107,7 @@ curl -s http://127.0.0.1:8080/v1/score \
   -H "Content-Type: application/json" \
   -d '{"raw": "GET /search?q=1'\'' UNION SELECT * FROM users-- HTTP/1.1", "entity_id": "203.0.113.99", "tenant_id": "acme", "format": "ocsf"}'
 
-# Envoy HTTP ext_authz check (returns HTTP 200 or HTTP 403)
+# Envoy HTTP ext_authz check: 403 when enforcing; with --shadow, 200 and "would_block": true
 curl -i -X POST http://127.0.0.1:8080/v1/envoy/ext_authz \
   -H "X-Original-Method: GET" \
   -H "X-Original-Uri: /search?q=1'+UNION+SELECT+*+FROM+users--" \
@@ -131,6 +134,14 @@ docker compose -f deploy/docker-compose.yml up --build
 | `/v1/hooks/test` | POST HTTP/JSON | Send a synthetic test alert through configured hooks |
 | `/healthz` | GET HTTP/JSON | Health status, active entities, state memory, and latency |
 | `/metrics` | GET Prometheus | Decision counters, hook delivery stats, latency, and feedback |
+
+## Operating safely
+
+### Shadow mode
+
+Start every deployment with `--shadow` (both runtimes). In shadow mode ext_authz always allows the request. Over gRPC it adds `x-alderson-shadow-would-block: true` to the upstream request when enforcement would have denied it; the HTTP ext_authz response carries `"would_block": true`. Decisions still reach your hooks, and `alderson_shadow_would_block_total` counts the would-be denials. `/healthz` reports `"enforcement": "shadow"` or `"enforce"`.
+
+`--shadow` is unrelated to the Python runtime's `--shadow-warmup`, which collects calibration scores before alerting.
 
 ## Alert hooks
 
@@ -177,8 +188,10 @@ If you prefer Python, the included runtime depends only on ONNX Runtime, Tokeniz
 
 ```bash
 pip install ./python
-python -m alderson.runtime --bundle ./models/alderson/onnx --host 0.0.0.0 --port 8080
+python -m alderson.runtime --bundle ./models/alderson/onnx --host 0.0.0.0 --port 8080 --shadow
 ```
+
+The Python server takes the same `--shadow` option as `aldersond`.
 
 ```python
 from alderson import AldersonConfig, AldersonSidecar, EventContextMeta

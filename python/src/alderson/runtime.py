@@ -1604,8 +1604,14 @@ def create_http_server(
     port: int = 8080,
     *,
     trust_forwarded_headers: bool = False,
+    shadow: bool = False,
 ) -> ThreadingHTTPServer:
-    """Zero-PyTorch HTTP sidecar supporting /v1/score, /v1/score/batch, /v1/envoy/ext_authz, /v1/feedback, /metrics, /healthz."""
+    """Zero-PyTorch HTTP sidecar supporting /v1/score, /v1/score/batch, /v1/envoy/ext_authz, /v1/feedback, /metrics, /healthz.
+
+    With `shadow=True`, ext_authz never denies; would-be denials are counted in /metrics.
+    """
+    counters_lock = threading.Lock()
+    counters = {"shadow_would_block": 0}
 
     class _Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: object) -> None:
@@ -1621,11 +1627,26 @@ def create_http_server(
 
         def do_GET(self) -> None:
             if self.path == "/healthz":
-                self._send_json(200, sidecar.health())
+                health = dict(sidecar.health())
+                health["enforcement"] = "shadow" if shadow else "enforce"
+                self._send_json(200, health)
             elif self.path == "/v1/hooks":
                 self._send_json(200, sidecar.hooks_status())
             elif self.path == "/metrics":
-                body = sidecar.prometheus_metrics().encode("utf-8")
+                with counters_lock:
+                    would_block = counters["shadow_would_block"]
+                prom = sidecar.prometheus_metrics()
+                if prom and not prom.endswith("\n"):
+                    prom += "\n"
+                prom += (
+                    "# HELP alderson_shadow_mode 1 when ext_authz runs observe-only and never denies\n"
+                    "# TYPE alderson_shadow_mode gauge\n"
+                    f"alderson_shadow_mode {int(shadow)}\n"
+                    "# HELP alderson_shadow_would_block_total ext_authz checks that enforcement would have denied\n"
+                    "# TYPE alderson_shadow_would_block_total counter\n"
+                    f"alderson_shadow_would_block_total {would_block}\n"
+                )
+                body = prom.encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
@@ -1668,10 +1689,16 @@ def create_http_server(
                     http_raw,
                     EventContextMeta(entity_id=actor, tenant_id=tenant, ts=time.time(), surface="http_waf"),
                 )
-                if dec.tier == "auto_block":
+                would_block = dec.tier == "auto_block"
+                if would_block and not shadow:
                     self._send_json(403, {"tier": "auto_block", "blocked": True})
-                else:
-                    self._send_json(200, {"tier": dec.tier, "blocked": False})
+                    return
+                resp: dict[str, object] = {"tier": dec.tier, "blocked": False}
+                if would_block:
+                    with counters_lock:
+                        counters["shadow_would_block"] += 1
+                    resp.update(shadow=True, would_block=True)
+                self._send_json(200, resp)
                 return
 
             try:
@@ -1739,6 +1766,12 @@ def main() -> None:
         action="store_true",
         help="Trust leftmost X-Forwarded-For hop and X-Tenant-Id / X-Actor-Id from upstream proxy",
     )
+    parser.add_argument(
+        "--shadow",
+        action="store_true",
+        help="Observe-only rollout: score and alert as usual, but never deny in ext_authz "
+        "(not to be confused with --shadow-warmup, which is calibration warm-up)",
+    )
     args = parser.parse_args()
 
     cli_tiers = tuple(t.strip() for t in args.webhook_tiers.split(",") if t.strip())
@@ -1781,6 +1814,7 @@ def main() -> None:
         host=args.host,
         port=args.port,
         trust_forwarded_headers=args.trust_forwarded_headers,
+        shadow=args.shadow,
     )
 
     def _handle_sig(_signum: int, _frame: Any) -> None:
@@ -1794,7 +1828,7 @@ def main() -> None:
 
     print(
         f"Alderson ONNX Sidecar ({args.precision}, hooks={sc.hooks.summary_counts()['configured']}) "
-        f"listening on http://{args.host}:{args.port}"
+        f"listening on http://{args.host}:{args.port} | enforcement={'shadow' if args.shadow else 'enforce'}"
     )
     try:
         srv.serve_forever()

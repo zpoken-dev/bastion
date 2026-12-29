@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
@@ -245,25 +246,76 @@ where
     out
 }
 
+/// How `auto_block` decisions are enforced. Shared by the gRPC and HTTP ext_authz paths so
+/// both behave the same in shadow mode.
+#[derive(Clone, Default)]
+pub struct Enforcement {
+    /// Observe-only rollout: never deny, but count the checks that would have been denied.
+    pub shadow: bool,
+    pub shadow_would_block: Arc<AtomicU64>,
+}
+
+impl Enforcement {
+    pub fn new(shadow: bool) -> Self {
+        Self {
+            shadow,
+            shadow_would_block: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Returns `(deny, would_block)` for a decision tier and counts shadow-mode would-be denials.
+    pub fn outcome(&self, tier: &str) -> (bool, bool) {
+        let would_block = tier == "auto_block";
+        if would_block && self.shadow {
+            self.shadow_would_block.fetch_add(1, Ordering::Relaxed);
+        }
+        (would_block && !self.shadow, would_block)
+    }
+
+    pub fn mode(&self) -> &'static str {
+        if self.shadow {
+            "shadow"
+        } else {
+            "enforce"
+        }
+    }
+
+    pub fn prometheus_lines(&self) -> String {
+        format!(
+            "# HELP alderson_shadow_mode 1 when ext_authz runs observe-only and never denies\n\
+             # TYPE alderson_shadow_mode gauge\n\
+             alderson_shadow_mode {}\n\
+             # HELP alderson_shadow_would_block_total ext_authz checks that enforcement would have denied\n\
+             # TYPE alderson_shadow_would_block_total counter\n\
+             alderson_shadow_would_block_total {}\n",
+            u8::from(self.shadow),
+            self.shadow_would_block.load(Ordering::Relaxed),
+        )
+    }
+}
+
 #[derive(Clone)]
 pub struct EnvoyAuthzService {
     sidecar: Arc<AldersonSidecar>,
     trust_forwarded_headers: bool,
+    enforcement: Enforcement,
 }
 
 impl EnvoyAuthzService {
     #[allow(dead_code)]
     pub fn new(sidecar: Arc<AldersonSidecar>) -> Self {
-        Self::with_trust_forwarded(sidecar, false)
+        Self::with_options(sidecar, false, Enforcement::default())
     }
 
-    pub fn with_trust_forwarded(
+    pub fn with_options(
         sidecar: Arc<AldersonSidecar>,
         trust_forwarded_headers: bool,
+        enforcement: Enforcement,
     ) -> Self {
         Self {
             sidecar,
             trust_forwarded_headers,
+            enforcement,
         }
     }
 
@@ -371,7 +423,8 @@ impl EnvoyAuthzService {
             .map_err(|e| Status::internal(format!("worker join error: {}", e)))?
             .map_err(|e| Status::internal(format!("alderson score error: {}", e)))?;
 
-        let resp = if dec.tier == "auto_block" {
+        let (deny, would_block) = self.enforcement.outcome(&dec.tier);
+        let resp = if deny {
             // Do NOT leak internal score, latency, or rule evidence to external callers in 403 responses.
             let denied_hdrs = vec![HeaderValueOption {
                 header: Some(HeaderValue {
@@ -391,7 +444,7 @@ impl EnvoyAuthzService {
                 })),
             }
         } else {
-            let ok_hdrs = vec![
+            let mut ok_hdrs = vec![
                 HeaderValueOption {
                     header: Some(HeaderValue {
                         key: "x-alderson-tier".to_string(),
@@ -411,6 +464,15 @@ impl EnvoyAuthzService {
                     }),
                 },
             ];
+            if would_block {
+                // Shadow mode: let the request through but tell the upstream it would have been denied.
+                ok_hdrs.push(HeaderValueOption {
+                    header: Some(HeaderValue {
+                        key: "x-alderson-shadow-would-block".to_string(),
+                        value: "true".to_string(),
+                    }),
+                });
+            }
             CheckResponse {
                 status: Some(RpcStatus {
                     code: 0,
@@ -470,5 +532,31 @@ where
                     .unwrap())
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enforce_mode_denies_auto_block_only() {
+        let e = Enforcement::new(false);
+        assert_eq!(e.outcome("auto_block"), (true, true));
+        assert_eq!(e.outcome("incident_page"), (false, false));
+        assert_eq!(e.outcome("allow"), (false, false));
+        assert_eq!(e.shadow_would_block.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn shadow_mode_never_denies_and_counts_would_blocks() {
+        let e = Enforcement::new(true);
+        assert_eq!(e.outcome("auto_block"), (false, true));
+        assert_eq!(e.outcome("auto_block"), (false, true));
+        assert_eq!(e.outcome("verify"), (false, false));
+        assert_eq!(e.shadow_would_block.load(Ordering::Relaxed), 2);
+        let prom = e.prometheus_lines();
+        assert!(prom.contains("alderson_shadow_mode 1\n"));
+        assert!(prom.contains("alderson_shadow_would_block_total 2\n"));
     }
 }
