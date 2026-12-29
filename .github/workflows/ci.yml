@@ -13,8 +13,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - name: Check & Build aldersond
-        working-directory: rust/aldersond
+      - name: Check & Build bastiond
+        working-directory: rust/bastiond
         run: |
           cargo clippy --all-targets -- -D warnings
           cargo test
@@ -84,13 +84,13 @@ jobs:
       - name: Download model bundle
         run: |
           python -m pip install --upgrade huggingface-hub
-          hf download divergentlabs/alderson --include "onnx/*" --local-dir models/alderson
+          hf download divergentlabs/alderson --include "onnx/*" --local-dir models/bastion
       - name: Build image
-        run: docker build -f deploy/Dockerfile.${{ matrix.image }} -t alderson-smoke .
+        run: docker build -f deploy/Dockerfile.${{ matrix.image }} -t bastion-smoke .
       - name: Start (enforce) and shadow containers
         run: |
-          docker run -d --name smoke -p 8080:8080 -v "$PWD/models/alderson/onnx:/models/onnx:ro" alderson-smoke
-          docker run -d --name smoke-shadow -p 8081:8080 -v "$PWD/models/alderson/onnx:/models/onnx:ro" alderson-smoke --shadow
+          docker run -d --name smoke -p 8080:8080 -v "$PWD/models/bastion/onnx:/models/onnx:ro" bastion-smoke
+          docker run -d --name smoke-shadow -p 8081:8080 -v "$PWD/models/bastion/onnx:/models/onnx:ro" bastion-smoke --shadow
           for port in 8080 8081; do
             for i in $(seq 1 90); do curl -fsS "http://127.0.0.1:$port/healthz" >/dev/null && break; sleep 1; done
             curl -fsS "http://127.0.0.1:$port/healthz"
@@ -116,7 +116,7 @@ jobs:
             -H "X-Original-Method: GET" -H "X-Original-Uri: $sqli" | grep -qx 403
           curl -s -X POST http://127.0.0.1:8081/v1/envoy/ext_authz -H "X-Original-Method: GET" -H "X-Original-Uri: $sqli" \
             | python -c 'import json,sys; d=json.load(sys.stdin); assert d["blocked"] is False and d["would_block"] is True, d'
-          curl -s http://127.0.0.1:8081/metrics | grep -x 'alderson_shadow_would_block_total 1'
+          curl -s http://127.0.0.1:8081/metrics | grep -x 'bastion_shadow_would_block_total 1'
       - name: Container logs
         if: failure()
         run: |

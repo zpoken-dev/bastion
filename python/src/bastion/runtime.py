@@ -1,4 +1,4 @@
-"""Alderson zero-PyTorch ONNX Runtime streaming security sidecar."""
+"""Bastion zero-PyTorch ONNX Runtime streaming security sidecar."""
 
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ import numpy as np
 import onnxruntime as ort
 from tokenizers import Tokenizer
 
-from alderson.calibration import (
+from bastion.calibration import (
     AlertTier,
     EntityRiskAccumulator,
     StratumCalibrator,
@@ -37,15 +37,15 @@ from alderson.calibration import (
     extract_http_stratum,
     extract_log_template,
 )
-from alderson.canonicalizer import canonicalize_log
-from alderson.features import (
+from bastion.canonicalizer import canonicalize_log
+from bastion.features import (
     EventContextMeta,
     OnlineBaselineTracker,
     detect_surface,
     extract_target_id,
 )
-from alderson.hooks import AlertHook, CallbackHook, HookConfig, HookDispatcher
-from alderson.syntax_verifier import is_sql_in_prose_context, verify_http_syntax
+from bastion.hooks import AlertHook, CallbackHook, HookConfig, HookDispatcher
+from bastion.syntax_verifier import is_sql_in_prose_context, verify_http_syntax
 
 STAGE_NAMES: tuple[str, ...] = (
     "recon",
@@ -69,8 +69,8 @@ _CLOUD_AUDIT_TAMPER_RE = re.compile(
 
 
 @dataclass
-class AldersonConfig:
-    bundle_dir: str = "models/alderson/onnx"
+class BastionConfig:
+    bundle_dir: str = "models/bastion/onnx"
     precision: str = "default"  # "default" | "int8"
     verify_sha256: bool = True
     intra_op_threads: int = 4
@@ -109,7 +109,7 @@ class AldersonConfig:
 
 
 @dataclass
-class AldersonDecision:
+class BastionDecision:
     entity_id: str
     target_id: str
     ts: float
@@ -198,13 +198,13 @@ class AldersonDecision:
             "confidence_score": int(round(max(0.0, min(100.0, (1.0 - self.tail_p) * 100.0)))),
             "metadata": {
                 "version": "1.3.0",
-                "product": {"name": "Alderson", "vendor_name": "alderson", "version": "3.0.0"},
+                "product": {"name": "Bastion", "vendor_name": "Zpoken", "version": "0.1.0"},
                 "tenant_uid": self.tenant_id,
             },
             "finding_info": {
                 "uid": f"{self.tenant_id}:{self.entity_id}:{int(self.ts * 1000)}",
-                "title": f"Alderson {self.tier} on {self.surface} ({self.entity_id})",
-                "analytic": {"name": "Alderson", "type": "Inline Streaming Sensor"},
+                "title": f"Bastion {self.tier} on {self.surface} ({self.entity_id})",
+                "analytic": {"name": "Bastion", "type": "Inline Streaming Sensor"},
                 "attacks": [{"tactic": {"name": st}, "confidence": prob} for st, prob in self.active_stages],
             },
             "actor": {"user": {"uid": self.entity_id}},
@@ -337,7 +337,7 @@ class _Stage1PrefilterPy:
         return float(self.bias + dot / math.sqrt(norm_sq)) if norm_sq > 1e-16 else self.bias
 
 
-class AldersonEngine:
+class BastionEngine:
     """Zero-PyTorch ONNX Runtime inference engine."""
 
     def __init__(
@@ -659,12 +659,12 @@ def _extract_stratum(canonical_text: str, surface: str, dt_sec: float = 0.0) -> 
     return f"{surface}@{band}"
 
 
-class AldersonSidecar:
+class BastionSidecar:
     """Zero-PyTorch multi-tenant ONNX streaming security sidecar."""
 
-    def __init__(self, cfg: AldersonConfig) -> None:
+    def __init__(self, cfg: BastionConfig) -> None:
         self.cfg = cfg
-        self.engine = AldersonEngine(
+        self.engine = BastionEngine(
             cfg.bundle_dir,
             precision=cfg.precision,
             verify_sha256=cfg.verify_sha256,
@@ -839,7 +839,7 @@ class AldersonSidecar:
         baseline_dist: float,
         latency_ms: float,
         sql_in_prose: bool = False,
-    ) -> AldersonDecision:
+    ) -> BastionDecision:
         stratum = _extract_stratum(canon, surface, dt_sec=dt_sec)
         tmpl = extract_log_template(canon)
 
@@ -1037,7 +1037,7 @@ class AldersonSidecar:
             else []
         )
 
-        dec = AldersonDecision(
+        dec = BastionDecision(
             entity_id=meta.entity_id,
             target_id=target_id,
             ts=float(meta.ts),
@@ -1074,7 +1074,7 @@ class AldersonSidecar:
         )
         return dec
 
-    def score_batch(self, events: list[tuple[str, EventContextMeta]]) -> list[AldersonDecision]:
+    def score_batch(self, events: list[tuple[str, EventContextMeta]]) -> list[BastionDecision]:
         if not events:
             return []
         t0 = time.perf_counter()
@@ -1243,7 +1243,7 @@ class AldersonSidecar:
             per_ev_ms = (elapsed_sec * 1000.0) / max(1, N)
             self._latency_ring.append(per_ev_ms)
 
-            decisions: list[AldersonDecision] = []
+            decisions: list[BastionDecision] = []
             for i, (_, meta) in enumerate(events):
                 dec = self._resolve_decision(
                     t_ctx=tenants[i],
@@ -1282,7 +1282,7 @@ class AldersonSidecar:
             self.hooks.emit(dec)
         return decisions
 
-    def score_event(self, raw_text: str, meta: EventContextMeta | None = None) -> AldersonDecision:
+    def score_event(self, raw_text: str, meta: EventContextMeta | None = None) -> BastionDecision:
         return self.score_batch([(raw_text, meta or EventContextMeta())])[0]
 
     def record_feedback(
@@ -1390,7 +1390,7 @@ class AldersonSidecar:
                     }
                 )
             manifest = {
-                "schema_version": "alderson.snapshot.v1",
+                "schema_version": "bastion.snapshot.v1",
                 "total_events": self.total_events,
                 "tenants": tenants_meta,
             }
@@ -1521,25 +1521,25 @@ class AldersonSidecar:
     def prometheus_metrics(self) -> str:
         h = self.health()
         lines = [
-            "# HELP alderson_events_total Total telemetry events scored",
-            "# TYPE alderson_events_total counter",
-            f"alderson_events_total {h['total_events_scored']}",
-            "# HELP alderson_active_entities Active entities held in 2 KB FP16 state store",
-            "# TYPE alderson_active_entities gauge",
-            f"alderson_active_entities {h['active_entities']}",
-            "# HELP alderson_latency_p50_ms Median per-event scoring latency in milliseconds",
-            "# TYPE alderson_latency_p50_ms gauge",
-            f"alderson_latency_p50_ms {h['p50_latency_ms']}",
-            "# HELP alderson_latency_p99_ms 99th-percentile per-event scoring latency in milliseconds",
-            "# TYPE alderson_latency_p99_ms gauge",
-            f"alderson_latency_p99_ms {h['p99_latency_ms']}",
-            "# HELP alderson_feedback_total Analyst feedback records",
-            "# TYPE alderson_feedback_total counter",
-            f'alderson_feedback_total{{label="false_positive"}} {self.feedback_fp_total}',
-            f'alderson_feedback_total{{label="true_positive"}} {self.feedback_tp_total}',
+            "# HELP bastion_events_total Total telemetry events scored",
+            "# TYPE bastion_events_total counter",
+            f"bastion_events_total {h['total_events_scored']}",
+            "# HELP bastion_active_entities Active entities held in 2 KB FP16 state store",
+            "# TYPE bastion_active_entities gauge",
+            f"bastion_active_entities {h['active_entities']}",
+            "# HELP bastion_latency_p50_ms Median per-event scoring latency in milliseconds",
+            "# TYPE bastion_latency_p50_ms gauge",
+            f"bastion_latency_p50_ms {h['p50_latency_ms']}",
+            "# HELP bastion_latency_p99_ms 99th-percentile per-event scoring latency in milliseconds",
+            "# TYPE bastion_latency_p99_ms gauge",
+            f"bastion_latency_p99_ms {h['p99_latency_ms']}",
+            "# HELP bastion_feedback_total Analyst feedback records",
+            "# TYPE bastion_feedback_total counter",
+            f'bastion_feedback_total{{label="false_positive"}} {self.feedback_fp_total}',
+            f'bastion_feedback_total{{label="true_positive"}} {self.feedback_tp_total}',
         ]
         for tier, cnt in self.tier_counts.items():
-            lines.append(f'alderson_decisions_total{{tier="{tier}"}} {cnt}')
+            lines.append(f'bastion_decisions_total{{tier="{tier}"}} {cnt}')
         lines.extend(self.hooks.prometheus_lines())
         return "\n".join(lines) + "\n"
 
@@ -1638,7 +1638,7 @@ def _build_envoy_raw_http_py(method: str, orig_path: str, headers: Any, body_str
 
 
 def create_http_server(
-    sidecar: AldersonSidecar,
+    sidecar: BastionSidecar,
     host: str = "127.0.0.1",
     port: int = 8080,
     *,
@@ -1697,7 +1697,7 @@ def create_http_server(
                 self._send_json(
                     403,
                     {
-                        "error": "admin endpoints answer loopback peers only; set ALDERSON_ADMIN_TOKEN "
+                        "error": "admin endpoints answer loopback peers only; set BASTION_ADMIN_TOKEN "
                         "(or --admin-token) to use them remotely"
                     },
                 )
@@ -1720,12 +1720,12 @@ def create_http_server(
                 if prom and not prom.endswith("\n"):
                     prom += "\n"
                 prom += (
-                    "# HELP alderson_shadow_mode 1 when ext_authz runs observe-only and never denies\n"
-                    "# TYPE alderson_shadow_mode gauge\n"
-                    f"alderson_shadow_mode {int(shadow)}\n"
-                    "# HELP alderson_shadow_would_block_total ext_authz checks that enforcement would have denied\n"
-                    "# TYPE alderson_shadow_would_block_total counter\n"
-                    f"alderson_shadow_would_block_total {would_block}\n"
+                    "# HELP bastion_shadow_mode 1 when ext_authz runs observe-only and never denies\n"
+                    "# TYPE bastion_shadow_mode gauge\n"
+                    f"bastion_shadow_mode {int(shadow)}\n"
+                    "# HELP bastion_shadow_would_block_total ext_authz checks that enforcement would have denied\n"
+                    "# TYPE bastion_shadow_would_block_total counter\n"
+                    f"bastion_shadow_would_block_total {would_block}\n"
                 )
                 body = prom.encode("utf-8")
                 self.send_response(200)
@@ -1836,8 +1836,8 @@ def create_http_server(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Alderson Zero-PyTorch ONNX Sidecar")
-    parser.add_argument("--bundle", default="models/alderson/onnx")
+    parser = argparse.ArgumentParser(description="Bastion Zero-PyTorch ONNX Sidecar")
+    parser.add_argument("--bundle", default="models/bastion/onnx")
     parser.add_argument("--precision", default="default", choices=["default", "int8"])
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8080)
@@ -1858,7 +1858,7 @@ def main() -> None:
     parser.add_argument(
         "--admin-token",
         default=None,
-        help="Bearer token for /v1/feedback, /v1/hooks and /v1/hooks/test (prefer the ALDERSON_ADMIN_TOKEN "
+        help="Bearer token for /v1/feedback, /v1/hooks and /v1/hooks/test (prefer the BASTION_ADMIN_TOKEN "
         "environment variable). Without a token those endpoints answer loopback peers only.",
     )
     parser.add_argument(
@@ -1880,7 +1880,7 @@ def main() -> None:
         help="Maximum feedback allowlist entries per tenant (0 = feedback never allowlists)",
     )
     args = parser.parse_args()
-    admin_token = (args.admin_token or os.environ.get("ALDERSON_ADMIN_TOKEN") or "").strip() or None
+    admin_token = (args.admin_token or os.environ.get("BASTION_ADMIN_TOKEN") or "").strip() or None
 
     cli_tiers = tuple(t.strip() for t in args.webhook_tiers.split(",") if t.strip())
     cli_hooks: list[HookConfig] = []
@@ -1907,8 +1907,8 @@ def main() -> None:
             )
         )
 
-    sc = AldersonSidecar(
-        AldersonConfig(
+    sc = BastionSidecar(
+        BastionConfig(
             bundle_dir=args.bundle,
             precision=args.precision,
             intra_op_threads=args.threads,
@@ -1938,7 +1938,7 @@ def main() -> None:
             pass
 
     print(
-        f"Alderson ONNX Sidecar ({args.precision}, hooks={sc.hooks.summary_counts()['configured']}) "
+        f"Bastion ONNX Sidecar ({args.precision}, hooks={sc.hooks.summary_counts()['configured']}) "
         f"listening on http://{args.host}:{args.port} | enforcement={'shadow' if args.shadow else 'enforce'} "
         f"| admin auth={'token' if admin_token else 'loopback_only'}"
     )

@@ -1,0 +1,16 @@
+Bastion
+Copyright 2026 Zpoken
+
+This product is derived from Alderson (https://github.com/divergentlabsxyz/alderson),
+Copyright Divergent Labs, licensed under the Apache License, Version 2.0.
+
+Bastion modifies the Alderson source code. Every file inherited from Alderson that
+Bastion changed has been modified by Zpoken; the full list of changes is in the
+git history of https://github.com/zpoken-dev/bastion, starting after upstream
+commit a50e14e5fd0a83da9aae372c83bf3b37ed9cc5ab (Alderson v3.0.0).
+
+By default Bastion loads the Alderson v3 model bundle from Hugging Face
+(divergentlabs/alderson), licensed under the Apache License, Version 2.0.
+
+"Alderson" is a name of Divergent Labs. Bastion is not affiliated with or
+endorsed by Divergent Labs.

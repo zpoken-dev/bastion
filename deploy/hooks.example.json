@@ -10,7 +10,7 @@
       "headers": {
         "Authorization": "Bearer ${SIEM_API_TOKEN}"
       },
-      "secret": "${ALDERSON_WEBHOOK_SECRET}",
+      "secret": "${BASTION_WEBHOOK_SECRET}",
       "timeout_ms": 3000,
       "max_retries": 2,
       "cooldown_sec": 30
@@ -27,7 +27,7 @@
     {
       "name": "audit-jsonl",
       "type": "jsonl",
-      "path": "/var/log/alderson/alerts.jsonl",
+      "path": "/var/log/bastion/alerts.jsonl",
       "format": "ocsf",
       "tiers": ["auto_block", "incident_page", "verify"]
     }

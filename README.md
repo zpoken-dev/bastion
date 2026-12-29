@@ -1,16 +1,10 @@
-# Alderson
+# Bastion
 
-> Research preview. Alderson is released as-is under the Apache-2.0 license. Run it in shadow mode before enabling inline blocking on production traffic, and deploy it alongside your existing security controls. Interfaces, alert schemas, and model artifacts may change between preview releases.
+> Preview. Bastion is released as-is under the Apache-2.0 license. Run it with `--shadow` before enabling inline blocking on production traffic, and deploy it alongside your existing security controls. Interfaces, alert schemas, and model artifacts may change between preview releases.
 
-Alderson is a self-hosted streaming telemetry classifier and Envoy authorization sidecar written in Rust. It runs on CPU through ONNX Runtime, so it needs no GPU or PyTorch install.
+Bastion is a self-hosted streaming security classifier and Envoy authorization sidecar written in Rust. It scores HTTP requests and security telemetry (cloud audit, host, NetFlow, agent tool calls) on CPU through ONNX Runtime, so it needs no GPU or PyTorch install. A neural encoder and per-entity behavioural state are backed by deterministic SQL injection and web-attack lexers, so known exploit syntax is blocked even when the model is unsure.
 
-On the [SOCBench Detection](https://socbench.org) benchmark, the shipped v3 ONNX bundle reaches 99.6% balanced accuracy. It produces zero false positives across all 543 benign units. Scoring all 1,205 units takes 24.1 seconds on CPU. Balanced accuracy is defined as (TPR + TNR) / 2, and [evals/SOCBENCH.md](./evals/SOCBENCH.md) covers the exact splits and scoring script.
-
-On held-out high-traffic HTTP traffic, v3 blocks 94.6% of attacks. Its false positive rate on that stream is 0.22%. On a 242-case Envoy authorization matrix, it blocks 91.7% of attacks. It produced one false block across 94 benign requests.
-
-On mixed real HTTP traffic, the Rust sidecar sustains 16,512 requests per second on an Apple M5 Pro CPU. Median latency is 0.052 ms. Tail latency at p99 stays at 0.82 ms. On worst-case 128-token inputs at batch size 1, the v3 encoder finishes in 0.44 ms on four CPU threads. Single-thread latency is 0.48 ms.
-
-The stripped Rust binary is 8.4 MB. Each tracked entity uses 2 KB of memory. Alderson connects to Envoy over v3 gRPC or HTTP external authorization, and exports OCSF v1.x Detection Findings alongside Prometheus metrics.
+Bastion is derived from [Alderson](https://github.com/divergentlabsxyz/alderson) by Divergent Labs (Apache-2.0) and runs the Alderson v3 model bundle by default. See [NOTICE](./NOTICE) for attribution and what changed.
 
 ## Benchmarks
 
@@ -18,7 +12,7 @@ The stripped Rust binary is 8.4 MB. Each tracked entity uses 2 KB of memory. Ald
 
 ### Classification quality
 
-Every row below evaluates the shipped v3 CPU ONNX bundle. HTTP rows measure Envoy 403 auto-blocks, while NetFlow, Cloud, Host, and Agent rows evaluate the standard ONNX sidecar. Full SOCBench scripts and protocol definitions are in [evals/SOCBENCH.md](./evals/SOCBENCH.md).
+The figures in this section were measured by the Alderson authors on the Alderson v3 CPU ONNX bundle, which Bastion uses by default; [evals/SOCBENCH.md](./evals/SOCBENCH.md) has the SOCBench method. Bastion's own regression results are under [Evals](#evals). HTTP rows measure Envoy 403 auto-blocks, while NetFlow, Cloud, Host, and Agent rows evaluate the standard ONNX sidecar. Full SOCBench scripts and protocol definitions are in [evals/SOCBENCH.md](./evals/SOCBENCH.md).
 
 | Benchmark / Surface | Balanced Accuracy | TPR | TNR | FPR |
 |---|---:|---:|---:|---:|
@@ -32,26 +26,26 @@ Every row below evaluates the shipped v3 CPU ONNX bundle. HTTP rows measure Envo
 | Cloud / IAM held-out stream | 100.0% | 100.0% | 100.0% | 0.00% |
 | Host / OS held-out stream | 82.2% | 100.0% | 64.4% | 35.63% |
 
-On held-out benign HTTP traffic from a separate 1,000-request web corpus, Alderson v3 produced zero blocks and two alert pages. Across 10,000 held-out Cloud audit events, it produced zero auto-blocks and a 1.15% alert-page rate.
+On held-out benign HTTP traffic from a separate 1,000-request web corpus, the v3 bundle produced zero blocks and two alert pages. Across 10,000 held-out Cloud audit events, it produced zero auto-blocks and a 1.15% alert-page rate.
 
 ### CPU throughput and latency
 
-Measured on an Apple M5 Pro CPU running the native Rust `aldersond` binary with the default v3 bundle:
+Measured on an Apple M5 Pro CPU running the native Rust `bastiond` binary with the default v3 bundle (Alderson authors' measurement):
 
 | Workload | Profile | p50 | p99 | Throughput |
 |---|---|---:|---:|---:|
 | Mixed real HTTP traffic (95% benign, 5% attack, Envoy mode) | 2 workers, 4 threads | 0.052 ms | 0.82 ms | 16,512 req/s |
-| Worst-case full encoder (`aldersond --bench`, 64 tokens, batch 1) | 1 worker, 4 threads | 0.27 ms | 0.37 ms | — |
-| Worst-case full encoder (`aldersond --bench`, 128 tokens, batch 1) | 1 worker, 4 threads | 0.44 ms | 0.58 ms | — |
-| Worst-case full encoder (`aldersond --bench`, 128 tokens, batch 1) | 1 worker, 1 thread | 0.48 ms | 0.51 ms | — |
-| Worst-case full encoder (`aldersond --bench`, batch 32) | 1 worker, 4 threads | — | — | 12,605 ev/s |
-| Worst-case full encoder (`aldersond --bench`, batch 32) | 1 worker, 1 thread | — | — | 10,043 ev/s |
+| Worst-case full encoder (`bastiond --bench`, 64 tokens, batch 1) | 1 worker, 4 threads | 0.27 ms | 0.37 ms | — |
+| Worst-case full encoder (`bastiond --bench`, 128 tokens, batch 1) | 1 worker, 4 threads | 0.44 ms | 0.58 ms | — |
+| Worst-case full encoder (`bastiond --bench`, 128 tokens, batch 1) | 1 worker, 1 thread | 0.48 ms | 0.51 ms | — |
+| Worst-case full encoder (`bastiond --bench`, batch 32) | 1 worker, 4 threads | — | — | 12,605 ev/s |
+| Worst-case full encoder (`bastiond --bench`, batch 32) | 1 worker, 1 thread | — | — | 10,043 ev/s |
 
 ## Pipeline
 
 ```text
   Envoy Proxy (gRPC :50051) ──┐
-  HTTP / SIEM / Agents (:8080)┼──► aldersond (Rust + ONNX Runtime)
+  HTTP / SIEM / Agents (:8080)┼──► bastiond (Rust + ONNX Runtime)
                               │      ├─ 1. Safe HTTP fast-path & header/body normalization
                               │      ├─ 2. Inline syntax verification & fast pre-filter
                               │      ├─ 3. Event encoder (encoder.onnx / encoder_int8.onnx)
@@ -67,23 +61,23 @@ Measured on an Apple M5 Pro CPU running the native Rust `aldersond` binary with 
 
 ```bash
 pip install huggingface-hub
-hf download divergentlabs/alderson --include "onnx/*" --local-dir ./models/alderson
+hf download divergentlabs/alderson --include "onnx/*" --local-dir ./models/bastion
 ```
 
 You can also pull the bundle with the included Python helper:
 
 ```bash
 pip install ./python
-alderson-pull --repo divergentlabs/alderson --out ./models/alderson
+bastion-pull --repo divergentlabs/alderson --out ./models/bastion
 ```
 
 ### 2. Run the Rust sidecar
 
 ```bash
-cargo build --release --manifest-path rust/aldersond/Cargo.toml
+cargo build --release --manifest-path rust/bastiond/Cargo.toml
 
-./rust/aldersond/target/release/aldersond \
-  --bundle ./models/alderson/onnx \
+./rust/bastiond/target/release/bastiond \
+  --bundle ./models/bastion/onnx \
   --precision default \
   --threads 4 \
   --workers 1 \
@@ -92,7 +86,7 @@ cargo build --release --manifest-path rust/aldersond/Cargo.toml
   --shadow
 ```
 
-`--shadow` scores and alerts as usual but never denies a request, so you can watch what Alderson would block before turning enforcement on. Drop the flag to enforce. See [Operating safely](#operating-safely).
+`--shadow` scores and alerts as usual but never denies a request, so you can watch what Bastion would block before turning enforcement on. Drop the flag to enforce. See [Operating safely](#operating-safely).
 
 ### 3. Score events
 
@@ -139,7 +133,7 @@ docker compose -f deploy/docker-compose.yml up --build
 
 ### Shadow mode
 
-Start every deployment with `--shadow` (both runtimes). In shadow mode ext_authz always allows the request. Over gRPC it adds `x-alderson-shadow-would-block: true` to the upstream request when enforcement would have denied it; the HTTP ext_authz response carries `"would_block": true`. Decisions still reach your hooks, and `alderson_shadow_would_block_total` counts the would-be denials. `/healthz` reports `"enforcement": "shadow"` or `"enforce"`.
+Start every deployment with `--shadow` (both runtimes). In shadow mode ext_authz always allows the request. Over gRPC it adds `x-bastion-shadow-would-block: true` to the upstream request when enforcement would have denied it; the HTTP ext_authz response carries `"would_block": true`. Decisions still reach your hooks, and `bastion_shadow_would_block_total` counts the would-be denials. `/healthz` reports `"enforcement": "shadow"` or `"enforce"`.
 
 `--shadow` is unrelated to the Python runtime's `--shadow-warmup`, which collects calibration scores before alerting.
 
@@ -147,15 +141,15 @@ Start every deployment with `--shadow` (both runtimes). In shadow mode ext_authz
 
 `/v1/feedback` can allowlist entities and `/v1/hooks/test` fires alerts, so both, along with `/v1/hooks`, are admin endpoints:
 
-- With `ALDERSON_ADMIN_TOKEN` set (or `--admin-token`), they require `Authorization: Bearer <token>` from every caller.
+- With `BASTION_ADMIN_TOKEN` set (or `--admin-token`), they require `Authorization: Bearer <token>` from every caller.
 - Without a token they only answer loopback callers. Requests through a published Docker port come from the bridge network, so they are refused.
 
-Scoring, ext_authz, `/healthz` and `/metrics` stay open; keep those ports on a private network. `--bind 127.0.0.1` keeps the `aldersond` listeners off the network entirely. Each admin call, allowed or denied, is logged to stderr with the caller's address.
+Scoring, ext_authz, `/healthz` and `/metrics` stay open; keep those ports on a private network. `--bind 127.0.0.1` keeps the `bastiond` listeners off the network entirely. Each admin call, allowed or denied, is logged to stderr with the caller's address.
 
 ```bash
-export ALDERSON_ADMIN_TOKEN="$(openssl rand -hex 32)"
+export BASTION_ADMIN_TOKEN="$(openssl rand -hex 32)"
 curl -s http://127.0.0.1:8080/v1/feedback \
-  -H "Authorization: Bearer $ALDERSON_ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $BASTION_ADMIN_TOKEN" -H "Content-Type: application/json" \
   -d '{"tenant_id": "acme", "surface": "http_waf", "is_false_positive": true, "entity_id": "203.0.113.10"}'
 ```
 
@@ -174,19 +168,19 @@ Webhook payloads can be formatted as OCSF Detection Findings, raw decisions, Sla
 Start the Rust or Python sidecar with a webhook or JSONL sink from the command line:
 
 ```bash
-./rust/aldersond/target/release/aldersond \
-  --bundle ./models/alderson/onnx \
+./rust/bastiond/target/release/bastiond \
+  --bundle ./models/bastion/onnx \
   --webhook-url https://hooks.slack.com/services/T000/B000/XXXX \
   --webhook-format slack \
   --webhook-cooldown-sec 60 \
-  --jsonl-output /var/log/alderson/alerts.jsonl
+  --jsonl-output /var/log/bastion/alerts.jsonl
 ```
 
 For multiple sinks with custom headers, environment variable substitution, and per-tenant or per-surface filters, pass a JSON config file modeled on `deploy/hooks.example.json`:
 
 ```bash
-./rust/aldersond/target/release/aldersond \
-  --bundle ./models/alderson/onnx \
+./rust/bastiond/target/release/bastiond \
+  --bundle ./models/bastion/onnx \
   --hooks-config ./deploy/hooks.example.json
 ```
 
@@ -210,15 +204,15 @@ If you prefer Python, the included runtime depends only on ONNX Runtime, Tokeniz
 
 ```bash
 pip install ./python
-python -m alderson.runtime --bundle ./models/alderson/onnx --host 0.0.0.0 --port 8080 --shadow
+python -m bastion.runtime --bundle ./models/bastion/onnx --host 0.0.0.0 --port 8080 --shadow
 ```
 
-The Python server takes the same `--shadow`, `--admin-token` / `ALDERSON_ADMIN_TOKEN`, `--allowlist-ttl-sec` and `--allowlist-max` options as `aldersond`.
+The Python server takes the same `--shadow`, `--admin-token` / `BASTION_ADMIN_TOKEN`, `--allowlist-ttl-sec` and `--allowlist-max` options as `bastiond`.
 
 ```python
-from alderson import AldersonConfig, AldersonSidecar, EventContextMeta
+from bastion import BastionConfig, BastionSidecar, EventContextMeta
 
-sidecar = AldersonSidecar(AldersonConfig(bundle_dir="./models/alderson/onnx"))
+sidecar = BastionSidecar(BastionConfig(bundle_dir="./models/bastion/onnx"))
 dec = sidecar.score_event(
     "op=iam:CreateAccessKey actor=IAMUser/ops status=Success",
     EventContextMeta(tenant_id="prod", entity_id="IAMUser/ops", surface="cloud_iam"),
@@ -243,11 +237,11 @@ python evals/web_and_envoy.py --mode syntax --strict
 Run the full Python ONNX sidecar against a downloaded bundle:
 
 ```bash
-python evals/sql_in_text.py --mode python --bundle ./models/alderson/onnx --strict
-python evals/web_and_envoy.py --mode python --bundle ./models/alderson/onnx --strict
+python evals/sql_in_text.py --mode python --bundle ./models/bastion/onnx --strict
+python evals/web_and_envoy.py --mode python --bundle ./models/bastion/onnx --strict
 ```
 
-Run both suites over HTTP (including live `/v1/envoy/ext_authz` UTF-8 boundary tests) against a running `aldersond` server:
+Run both suites over HTTP (including live `/v1/envoy/ext_authz` UTF-8 boundary tests) against a running `bastiond` server:
 
 ```bash
 python evals/sql_in_text.py --mode http --url http://127.0.0.1:8080 --strict
@@ -262,7 +256,7 @@ python evals/socbench_eval.py --parquet /path/to/benchmark-v0.parquet --mode heu
 
 ## Containers
 
-The Rust runtime image in `deploy/Dockerfile.rust` packages `aldersond` and ONNX Runtime in roughly 61 MB. Mounting or bundling the ONNX weights adds roughly 41 MB for a combined footprint near 102 MB. The Python ONNX container in `deploy/Dockerfile.onnx` builds to roughly 150 MB with no PyTorch or Transformers.
+The Rust runtime image in `deploy/Dockerfile.rust` packages `bastiond` and ONNX Runtime in roughly 61 MB. Mounting or bundling the ONNX weights adds roughly 41 MB for a combined footprint near 102 MB. The Python ONNX container in `deploy/Dockerfile.onnx` builds to roughly 150 MB with no PyTorch or Transformers.
 
 ## Security
 

@@ -1,4 +1,4 @@
-"""Download verified Alderson ONNX model bundles from Hugging Face Hub."""
+"""Download verified Bastion ONNX model bundles from Hugging Face Hub."""
 
 from __future__ import annotations
 
@@ -48,7 +48,7 @@ def verify_bundle_manifest(bundle_dir: Path) -> None:
 
 def download_bundle(
     repo_id: str = "divergentlabs/alderson",
-    out_dir: str | Path = "models/alderson",
+    out_dir: str | Path = "models/bastion",
     *,
     revision: str | None = None,
     verify_sha256: bool = True,
@@ -69,10 +69,10 @@ def download_bundle(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Download Alderson ONNX bundle from Hugging Face Hub")
+    parser = argparse.ArgumentParser(description="Download Bastion ONNX bundle from Hugging Face Hub")
     parser.add_argument("--repo", default="divergentlabs/alderson", help="Hugging Face model repository ID")
     parser.add_argument("--revision", default=None, help="Optional git revision / commit SHA / tag to pin")
-    parser.add_argument("--out", default="models/alderson", help="Local target directory")
+    parser.add_argument("--out", default="models/bastion", help="Local target directory")
     parser.add_argument("--skip-sha256", action="store_true", help="Skip SHA-256 manifest verification")
     args = parser.parse_args()
     bundle = download_bundle(
@@ -81,7 +81,7 @@ def main() -> None:
         revision=args.revision,
         verify_sha256=not args.skip_sha256,
     )
-    print(f"Downloaded and verified Alderson ONNX bundle -> {bundle}")
+    print(f"Downloaded and verified Bastion ONNX bundle -> {bundle}")
 
 
 if __name__ == "__main__":

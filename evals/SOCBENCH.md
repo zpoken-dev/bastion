@@ -1,10 +1,12 @@
 # SOCBench Detection Evaluation Methodology
 
+> These results were produced by the Alderson authors on the Alderson model bundles (`divergentlabs/alderson`), which Bastion loads unchanged by default.
+
 This document describes the exact dataset construction, input schema, evaluation protocols, scoring formulas, and scope of the [SOCBench Detection](https://socbench.org) results reported for Alderson.
 
 ## Scope
 
-Starting with Alderson v2 and v3, the shipped multi-surface ONNX bundle on Hugging Face (`divergentlabs/alderson`) includes NetFlow telemetry directly and can be evaluated out of the box with `evals/socbench_eval.py --mode onnx --bundle ./models/alderson/onnx --threshold 0.0`. The earlier v1 multi-surface bundle was not trained on NetFlow records and scored 0% attack recall zero-shot.
+Starting with Alderson v2 and v3, the shipped multi-surface ONNX bundle on Hugging Face (`divergentlabs/alderson`) includes NetFlow telemetry directly and can be evaluated out of the box with `evals/socbench_eval.py --mode onnx --bundle ./models/bastion/onnx --threshold 0.0`. The earlier v1 multi-surface bundle was not trained on NetFlow records and scored 0% attack recall zero-shot.
 
 On Protocol A (official-scale 1,205-unit disjoint test split), the shipped v3 ONNX bundle reaches 99.6% balanced accuracy (0.9962 Verdict F1, 0.9891 Per-Flow F1, 0 false positives across 543 benign units) in 24.1 seconds on CPU (20.0 ms per unit). Protocol B (leave-capture-out generalization to unseen malware captures and unseen benign networks) is reported below for the split-trained baseline reference alongside non-neural baselines.
 
@@ -97,5 +99,5 @@ Download `benchmark-v0.parquet` from the official SOCBench dataset and run `eval
 python evals/socbench_eval.py --parquet /path/to/benchmark-v0.parquet --mode heuristic --protocol A
 
 # Evaluate any ONNX encoder bundle on Protocol A or Protocol B
-python evals/socbench_eval.py --parquet /path/to/benchmark-v0.parquet --mode onnx --bundle ./models/alderson/onnx --protocol A --threshold 0.0
+python evals/socbench_eval.py --parquet /path/to/benchmark-v0.parquet --mode onnx --bundle ./models/bastion/onnx --protocol A --threshold 0.0
 ```

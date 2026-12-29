@@ -9,5 +9,5 @@ build/
 *.egg-info/
 .DS_Store
 models/
-rust/aldersond/target/
+rust/bastiond/target/
 *.snapshot.safetensors

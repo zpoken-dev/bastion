@@ -3,8 +3,8 @@
 
 Supports three execution modes:
   1. --mode syntax  : Deterministic syntax verifier & prose guard (no model weights needed).
-  2. --mode python  : Full zero-PyTorch Python ONNX sidecar (AldersonSidecar).
-  3. --mode http    : Live HTTP sidecar (e.g. native Rust `aldersond` on /v1/score).
+  2. --mode python  : Full zero-PyTorch Python ONNX sidecar (BastionSidecar).
+  3. --mode http    : Live HTTP sidecar (e.g. native Rust `bastiond` on /v1/score).
 """
 
 from __future__ import annotations
@@ -83,18 +83,18 @@ def run_eval(args: argparse.Namespace) -> dict[str, Any]:
             sys.path.insert(0, str(repo_python_src))
 
     if args.mode == "python":
-        from alderson import AldersonConfig, AldersonSidecar, EventContextMeta
+        from bastion import BastionConfig, BastionSidecar, EventContextMeta
 
-        sidecar = AldersonSidecar(
-            AldersonConfig(
+        sidecar = BastionSidecar(
+            BastionConfig(
                 bundle_dir=args.bundle,
                 precision=args.precision,
                 intra_op_threads=args.threads,
             )
         )
     elif args.mode == "syntax":
-        from alderson.canonicalizer import canonicalize_log
-        from alderson.syntax_verifier import verify_http_syntax
+        from bastion.canonicalizer import canonicalize_log
+        from bastion.syntax_verifier import verify_http_syntax
 
     def evaluate_one(
         raw: str,
@@ -283,7 +283,7 @@ def run_eval(args: argparse.Namespace) -> dict[str, Any]:
 def _print_report(rep: dict[str, Any]) -> None:
     s = rep["summary"]
     t = rep["multi_turn_state_taint"]
-    print(f"\n=== Alderson SQL-in-Text Eval ({rep['mode']}) ===")
+    print(f"\n=== Bastion SQL-in-Text Eval ({rep['mode']}) ===")
     print(
         f"Balanced Accuracy: {s['balanced_accuracy']*100:.2f}% | "
         f"TPR: {s['tpr']*100:.2f}% ({s['attack_tp']}/{s['attack_cases']}, auto_block={s['attack_auto_block']}) | "
@@ -319,10 +319,10 @@ def _print_report(rep: dict[str, Any]) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run Alderson SQL-in-text false-positive and recall eval")
+    parser = argparse.ArgumentParser(description="Run Bastion SQL-in-text false-positive and recall eval")
     parser.add_argument("--mode", choices=["syntax", "python", "http"], default="syntax")
     parser.add_argument("--dataset", default=str(DEFAULT_DATASET))
-    parser.add_argument("--bundle", default="models/alderson/onnx")
+    parser.add_argument("--bundle", default="models/bastion/onnx")
     parser.add_argument("--precision", choices=["default", "int8"], default="default")
     parser.add_argument("--threads", type=int, default=2)
     parser.add_argument("--url", default="http://127.0.0.1:8080")

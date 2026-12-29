@@ -1,4 +1,4 @@
-# Envoy Proxy v3 configuration wired to Alderson Rust gRPC ext_authz sidecar (port 50051)
+# Envoy Proxy v3 configuration wired to Bastion Rust gRPC ext_authz sidecar (port 50051)
 static_resources:
   listeners:
     - name: ingress_http
@@ -11,7 +11,7 @@ static_resources:
             - name: envoy.filters.network.http_connection_manager
               typed_config:
                 "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
-                stat_prefix: alderson_ingress
+                stat_prefix: bastion_ingress
                 route_config:
                   name: local_route
                   virtual_hosts:
@@ -32,14 +32,14 @@ static_resources:
                         pack_as_bytes: true
                       grpc_service:
                         envoy_grpc:
-                          cluster_name: alderson_authz_grpc
+                          cluster_name: bastion_authz_grpc
                         timeout: 0.05s
                   - name: envoy.filters.http.router
                     typed_config:
                       "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
 
   clusters:
-    - name: alderson_authz_grpc
+    - name: bastion_authz_grpc
       type: STRICT_DNS
       lb_policy: ROUND_ROBIN
       typed_extension_protocol_options:
@@ -48,13 +48,13 @@ static_resources:
           explicit_http_config:
             http2_protocol_options: {}
       load_assignment:
-        cluster_name: alderson_authz_grpc
+        cluster_name: bastion_authz_grpc
         endpoints:
           - lb_endpoints:
               - endpoint:
                   address:
                     socket_address:
-                      address: aldersond
+                      address: bastiond
                       port_value: 50051
 
     - name: upstream_service

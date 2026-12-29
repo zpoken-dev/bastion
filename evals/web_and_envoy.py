@@ -11,7 +11,7 @@ Covers real-world deployment edge cases:
 Modes:
   --mode syntax : Fast deterministic syntax/URL/dotfile checks (no model weights needed; runs in CI)
   --mode python : Full Python ONNX sidecar evaluation
-  --mode http   : Live HTTP sidecar evaluation (tests /v1/score AND /v1/envoy/ext_authz on Rust aldersond)
+  --mode http   : Live HTTP sidecar evaluation (tests /v1/score AND /v1/envoy/ext_authz on Rust bastiond)
 """
 
 from __future__ import annotations
@@ -198,14 +198,14 @@ def run_eval(args: argparse.Namespace) -> dict[str, Any]:
 
     sidecar = None
     if args.mode == "python":
-        from alderson import AldersonConfig, AldersonSidecar, EventContextMeta
+        from bastion import BastionConfig, BastionSidecar, EventContextMeta
 
-        sidecar = AldersonSidecar(
-            AldersonConfig(bundle_dir=args.bundle, precision=args.precision, intra_op_threads=args.threads)
+        sidecar = BastionSidecar(
+            BastionConfig(bundle_dir=args.bundle, precision=args.precision, intra_op_threads=args.threads)
         )
     elif args.mode == "syntax":
-        from alderson.canonicalizer import canonicalize_log
-        from alderson.syntax_verifier import verify_http_syntax
+        from bastion.canonicalizer import canonicalize_log
+        from bastion.syntax_verifier import verify_http_syntax
 
     def score(raw: str, *, entity_id: str, surface: str = "http_waf", ts: float = 1_700_000_000.0, http_status: int | None = None) -> dict[str, Any]:
         if args.mode == "syntax":
@@ -380,9 +380,9 @@ def run_eval(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def main() -> int:
-    p = argparse.ArgumentParser(description="Run Alderson web, Envoy UTF-8, visitor, and Cloud/Host eval")
+    p = argparse.ArgumentParser(description="Run Bastion web, Envoy UTF-8, visitor, and Cloud/Host eval")
     p.add_argument("--mode", choices=["syntax", "python", "http"], default="syntax")
-    p.add_argument("--bundle", default="models/alderson/onnx")
+    p.add_argument("--bundle", default="models/bastion/onnx")
     p.add_argument("--precision", choices=["default", "int8"], default="default")
     p.add_argument("--threads", type=int, default=2)
     p.add_argument("--url", default="http://127.0.0.1:8080")
@@ -391,7 +391,7 @@ def main() -> int:
     args = p.parse_args()
 
     rep = run_eval(args)
-    print(f"\n=== Alderson Web, Envoy UTF-8 & Cloud/Host Eval ({rep['mode']}) ===")
+    print(f"\n=== Bastion Web, Envoy UTF-8 & Cloud/Host Eval ({rep['mode']}) ===")
     print(f"Benign URLs:   blocks={rep['benign_urls']['blocks']}/{rep['benign_urls']['total']} pages={rep['benign_urls']['incident_pages']}/{rep['benign_urls']['total']}")
     print(f"Attack URLs:   auto_blocks={rep['attack_urls']['auto_blocks']}/{rep['attack_urls']['total']}")
     print(f"UTF-8 Safety:  passed={rep['utf8_boundary']['passed']}/{rep['utf8_boundary']['total']}")

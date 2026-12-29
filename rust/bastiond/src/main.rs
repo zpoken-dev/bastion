@@ -1,4 +1,4 @@
-//! Alderson Native Rust Sidecar (`aldersond`: ONNX Runtime + Envoy ext_authz gRPC + HTTP/OCSF/Prometheus).
+//! Bastion Native Rust Sidecar (`bastiond`: ONNX Runtime + Envoy ext_authz gRPC + HTTP/OCSF/Prometheus).
 
 mod engine;
 mod envoy_grpc;
@@ -28,7 +28,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::engine::{
-    percentiles, resolve_default_ort_dylib, AldersonSidecar, ScoreEventRequest, DEFAULT_ALLOWLIST_MAX_PER_TENANT,
+    percentiles, resolve_default_ort_dylib, BastionSidecar, ScoreEventRequest, DEFAULT_ALLOWLIST_MAX_PER_TENANT,
     DEFAULT_ALLOWLIST_TTL_SEC,
 };
 use crate::envoy_grpc::{build_envoy_raw_http, extract_xff_actor, Enforcement, EnvoyAuthzService};
@@ -39,7 +39,7 @@ const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Clone)]
 struct AppState {
-    sidecar: Arc<AldersonSidecar>,
+    sidecar: Arc<BastionSidecar>,
     trust_forwarded_headers: bool,
     enforcement: Enforcement,
     admin_mode: &'static str,
@@ -122,7 +122,7 @@ async fn admin_guard(State(auth): State<AdminAuth>, req: Request, next: Next) ->
         (
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({
-                "error": "admin endpoints answer loopback peers only; set ALDERSON_ADMIN_TOKEN (or --admin-token) to use them remotely"
+                "error": "admin endpoints answer loopback peers only; set BASTION_ADMIN_TOKEN (or --admin-token) to use them remotely"
             })),
         )
             .into_response()
@@ -138,10 +138,10 @@ fn admin_routes<S: Clone + Send + Sync + 'static>(routes: Router<S>, auth: Admin
 static GLOBAL: MiMalloc = MiMalloc;
 
 #[derive(Parser, Debug)]
-#[command(name = "aldersond", about = "Alderson Rust ONNX + Envoy ext_authz Sidecar")]
+#[command(name = "bastiond", about = "Bastion Rust ONNX + Envoy ext_authz Sidecar")]
 struct Cli {
     /// Path to model bundle directory (containing manifest.json, *.onnx, tokenizer.json)
-    #[arg(long, default_value = "models/alderson/onnx")]
+    #[arg(long, default_value = "models/bastion/onnx")]
     bundle: PathBuf,
     /// Encoder precision: "default" or "int8"
     #[arg(long, default_value = "default")]
@@ -204,12 +204,12 @@ struct Cli {
     #[arg(long, default_value = "0.0.0.0")]
     bind: IpAddr,
     /// Bearer token for /v1/feedback, /v1/hooks and /v1/hooks/test. Prefer the
-    /// ALDERSON_ADMIN_TOKEN environment variable, which keeps it out of the process list.
+    /// BASTION_ADMIN_TOKEN environment variable, which keeps it out of the process list.
     /// Without a token those endpoints answer loopback peers only.
     #[arg(long)]
     admin_token: Option<String>,
     /// Observe-only rollout: score and alert as usual, but never deny in ext_authz.
-    /// Would-be denials are counted in alderson_shadow_would_block_total.
+    /// Would-be denials are counted in bastion_shadow_would_block_total.
     #[arg(long, default_value_t = false)]
     shadow: bool,
     /// Seconds an allowlist entry created by false-positive feedback lasts (0 = until removed)
@@ -567,7 +567,7 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let default_dylib = resolve_default_ort_dylib();
 
-    let mut loaded = AldersonSidecar::load(
+    let mut loaded = BastionSidecar::load(
         &cli.bundle,
         &cli.precision,
         cli.threads,
@@ -745,7 +745,7 @@ async fn main() -> Result<()> {
     let admin_auth = AdminAuth::new(
         cli.admin_token
             .clone()
-            .or_else(|| std::env::var("ALDERSON_ADMIN_TOKEN").ok()),
+            .or_else(|| std::env::var("BASTION_ADMIN_TOKEN").ok()),
     );
     let enforcement = Enforcement::new(cli.shadow);
     let app_state = AppState {
@@ -780,7 +780,7 @@ async fn main() -> Result<()> {
     );
 
     eprintln!(
-        "aldersond ({}, workers={}, threads={}, hooks={}) | HTTP={} | Envoy ext_authz gRPC={} | enforcement={} | admin auth={}",
+        "bastiond ({}, workers={}, threads={}, hooks={}) | HTTP={} | Envoy ext_authz gRPC={} | enforcement={} | admin auth={}",
         cli.precision,
         cli.workers,
         cli.threads,
@@ -791,10 +791,10 @@ async fn main() -> Result<()> {
         admin_auth.mode(),
     );
     if enforcement.shadow {
-        eprintln!("aldersond: shadow mode: ext_authz never denies; would-be denials are counted in alderson_shadow_would_block_total");
+        eprintln!("bastiond: shadow mode: ext_authz never denies; would-be denials are counted in bastion_shadow_would_block_total");
     }
     if admin_auth.token.is_none() && !is_loopback(cli.bind) {
-        eprintln!("aldersond: no admin token set: /v1/feedback and /v1/hooks* answer loopback peers only");
+        eprintln!("bastiond: no admin token set: /v1/feedback and /v1/hooks* answer loopback peers only");
     }
 
     let (shutdown_tx, mut shutdown_rx_http) = tokio::sync::watch::channel(false);

@@ -1,4 +1,4 @@
-//! Alderson native Rust inference engine:
+//! Bastion native Rust inference engine:
 //! - Dual-graph ONNX Runtime (`encoder.onnx` / `encoder_int8.onnx` + `state_step.onnx`)
 //! - Fixed-bucket tokenization (`L in {64, 128, 256}`) via Hugging Face Rust `tokenizers`
 //! - Fixed `2.0 KB` `half::f16` (`[4, 256]`) bounded LRU Actor & Target states per `tenant_id`
@@ -265,13 +265,13 @@ impl ScoreDecision {
             "confidence_score": conf_score,
             "metadata": {
                 "version": "1.3.0",
-                "product": {"name": "Alderson", "vendor_name": "alderson", "version": env!("CARGO_PKG_VERSION")},
+                "product": {"name": "Bastion", "vendor_name": "Zpoken", "version": env!("CARGO_PKG_VERSION")},
                 "tenant_uid": self.tenant_id,
             },
             "finding_info": {
                 "uid": format!("{}:{}:{}", self.tenant_id, self.entity_id, (self.ts * 1000.0) as i64),
-                "title": format!("Alderson {} on {} ({})", self.tier, self.surface, self.entity_id),
-                "analytic": {"name": "Alderson", "type": "Inline Streaming Sensor"},
+                "title": format!("Bastion {} on {} ({})", self.tier, self.surface, self.entity_id),
+                "analytic": {"name": "Bastion", "type": "Inline Streaming Sensor"},
                 "attacks": attacks,
             },
             "actor": {"user": {"uid": self.entity_id}},
@@ -929,7 +929,7 @@ struct OrtWorker {
 
 pub type StepStateOutputs = (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>);
 
-pub struct AldersonSidecar {
+pub struct BastionSidecar {
     pub manifest: ModelManifest,
     pub precision: String,
     _env: ort::environment::Environment,
@@ -962,7 +962,7 @@ fn sha256_path(path: &Path) -> Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-impl AldersonSidecar {
+impl BastionSidecar {
     pub fn load(
         bundle_dir: &Path,
         precision: &str,
@@ -1035,12 +1035,12 @@ impl AldersonSidecar {
         let env = if let Some(p) = resolved_dylib {
             ort::init_from(p)
                 .map_err(|e| anyhow!("ort init_from failed: {}", e))?
-                .with_name("alderson")
+                .with_name("bastion")
                 .build()
                 .map_err(|e| anyhow!("ort env build failed: {}", e))?
         } else {
             ort::init()
-                .with_name("alderson")
+                .with_name("bastion")
                 .build()
                 .map_err(|e| anyhow!("ort env build failed: {}", e))?
         };
@@ -2591,22 +2591,22 @@ impl AldersonSidecar {
     pub fn prometheus_metrics(&self) -> String {
         let h = self.health_json();
         let mut out = format!(
-            "# HELP alderson_events_total Total events scored by Alderson sidecar\n\
-             # TYPE alderson_events_total counter\n\
-             alderson_events_total {}\n\
-             # HELP alderson_active_entities Active entities in 2 KB FP16 state store\n\
-             # TYPE alderson_active_entities gauge\n\
-             alderson_active_entities {}\n\
-             # HELP alderson_latency_p50_ms Median scoring latency in ms\n\
-             # TYPE alderson_latency_p50_ms gauge\n\
-             alderson_latency_p50_ms {}\n\
-             # HELP alderson_latency_p99_ms p99 scoring latency in ms\n\
-             # TYPE alderson_latency_p99_ms gauge\n\
-             alderson_latency_p99_ms {}\n\
-             alderson_decisions_total{{tier=\"auto_block\"}} {}\n\
-             alderson_decisions_total{{tier=\"incident_page\"}} {}\n\
-             alderson_feedback_total{{label=\"false_positive\"}} {}\n\
-             alderson_feedback_total{{label=\"true_positive\"}} {}\n",
+            "# HELP bastion_events_total Total events scored by Bastion sidecar\n\
+             # TYPE bastion_events_total counter\n\
+             bastion_events_total {}\n\
+             # HELP bastion_active_entities Active entities in 2 KB FP16 state store\n\
+             # TYPE bastion_active_entities gauge\n\
+             bastion_active_entities {}\n\
+             # HELP bastion_latency_p50_ms Median scoring latency in ms\n\
+             # TYPE bastion_latency_p50_ms gauge\n\
+             bastion_latency_p50_ms {}\n\
+             # HELP bastion_latency_p99_ms p99 scoring latency in ms\n\
+             # TYPE bastion_latency_p99_ms gauge\n\
+             bastion_latency_p99_ms {}\n\
+             bastion_decisions_total{{tier=\"auto_block\"}} {}\n\
+             bastion_decisions_total{{tier=\"incident_page\"}} {}\n\
+             bastion_feedback_total{{label=\"false_positive\"}} {}\n\
+             bastion_feedback_total{{label=\"true_positive\"}} {}\n",
             h["total_events_scored"],
             h["active_entities"],
             h["p50_latency_ms"],

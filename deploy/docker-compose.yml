@@ -1,14 +1,14 @@
 services:
-  aldersond:
+  bastiond:
     build:
       context: ..
       dockerfile: deploy/Dockerfile.rust
     environment:
-      # Set ALDERSON_ADMIN_TOKEN (shell or .env) to use /v1/feedback and /v1/hooks* from the host.
+      # Set BASTION_ADMIN_TOKEN (shell or .env) to use /v1/feedback and /v1/hooks* from the host.
       # Without it those endpoints only answer callers inside the container.
-      - ALDERSON_ADMIN_TOKEN=${ALDERSON_ADMIN_TOKEN:-}
+      - BASTION_ADMIN_TOKEN=${BASTION_ADMIN_TOKEN:-}
     volumes:
-      - ../models/alderson:/models:ro
+      - ../models/bastion:/models:ro
     ports:
       # Host-only: Envoy reaches the sidecar over the compose network.
       - "127.0.0.1:8080:8080"
@@ -21,7 +21,7 @@ services:
   envoy:
     image: envoyproxy/envoy:v1.31-latest
     depends_on:
-      - aldersond
+      - bastiond
       - upstream
     volumes:
       - ./envoy.yaml:/etc/envoy/envoy.yaml:ro

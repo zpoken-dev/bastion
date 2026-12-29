@@ -151,7 +151,7 @@ def split_protocol_b(units: list[SocUnit], seed: int = 42) -> tuple[list[SocUnit
 
 
 def flow_to_canonical(cols: dict[str, list[Any]], idx: int, unit: SocUnit) -> str:
-    from alderson.canonicalizer import canonicalize_log
+    from bastion.canonicalizer import canonicalize_log
 
     obj = {
         "protocol": cols["protocol"][idx],
@@ -276,7 +276,7 @@ def main() -> int:
     parser.add_argument("--parquet", required=True, help="Path to SOCBench benchmark-v0.parquet")
     parser.add_argument("--protocol", choices=["A", "B"], default="A")
     parser.add_argument("--mode", choices=["heuristic", "onnx"], default="heuristic")
-    parser.add_argument("--bundle", default="models/alderson/onnx")
+    parser.add_argument("--bundle", default="models/bastion/onnx")
     parser.add_argument("--precision", choices=["default", "int8"], default="default")
     parser.add_argument("--threshold", type=float, default=0.0)
     parser.add_argument("--max-units", type=int, default=0, help="Optional cap for quick smoke runs (0 = full split)")
@@ -328,9 +328,9 @@ def main() -> int:
             "confusion": {"tp": tp, "fp": fp, "fn": fn, "tn": tn},
         }
     else:
-        from alderson.runtime import AldersonEngine
+        from bastion.runtime import BastionEngine
 
-        eng = AldersonEngine(args.bundle, precision=args.precision, intra_op_threads=4)
+        eng = BastionEngine(args.bundle, precision=args.precision, intra_op_threads=4)
 
         def _pred(txts: list[str]) -> np.ndarray:
             out = []

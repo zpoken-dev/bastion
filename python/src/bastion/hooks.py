@@ -1,4 +1,4 @@
-"""Non-blocking alert hooks and webhook dispatcher for the Alderson Python sidecar.
+"""Non-blocking alert hooks and webhook dispatcher for the Bastion Python sidecar.
 
 Uses the Python standard library only (zero extra dependencies):
 - Webhook sink (`type="webhook"`): HTTP/HTTPS POST with OCSF, raw decision, Slack,
@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 if TYPE_CHECKING:
-    from alderson.runtime import AldersonDecision
+    from bastion.runtime import BastionDecision
 
 _ENV_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _VALID_FORMATS = {"ocsf", "decision", "slack", "pagerduty"}
@@ -171,7 +171,7 @@ class HookConfig:
         )
 
 
-def matches_filters(cfg: HookConfig, decision: AldersonDecision) -> bool:
+def matches_filters(cfg: HookConfig, decision: BastionDecision) -> bool:
     if cfg.tiers and "*" not in cfg.tiers and decision.tier not in cfg.tiers:
         return False
     if cfg.surfaces and "*" not in cfg.surfaces and decision.surface not in cfg.surfaces:
@@ -182,7 +182,7 @@ def matches_filters(cfg: HookConfig, decision: AldersonDecision) -> bool:
 
 
 def format_payload(
-    decision: AldersonDecision,
+    decision: BastionDecision,
     fmt: str,
     routing_key: str | None = None,
 ) -> dict[str, object]:
@@ -199,11 +199,11 @@ def format_payload(
         ten_s = _escape_slack_mrkdwn(decision.tenant_id)
         tgt_s = _escape_slack_mrkdwn(decision.target_id)
         return {
-            "text": f"[Alderson] {tier_s} on {surf_s} (entity={ent_s}, tenant={ten_s})",
+            "text": f"[Bastion] {tier_s} on {surf_s} (entity={ent_s}, tenant={ten_s})",
             "blocks": [
                 {
                     "type": "header",
-                    "text": {"type": "plain_text", "text": f"Alderson Alert: {decision.tier}"},
+                    "text": {"type": "plain_text", "text": f"Bastion Alert: {decision.tier}"},
                 },
                 {
                     "type": "section",
@@ -225,9 +225,9 @@ def format_payload(
     }.get(decision.tier, "info")
     payload: dict[str, object] = {
         "event_action": "trigger",
-        "dedup_key": f"alderson:{decision.tenant_id}:{decision.entity_id}:{decision.surface}",
+        "dedup_key": f"bastion:{decision.tenant_id}:{decision.entity_id}:{decision.surface}",
         "payload": {
-            "summary": f"Alderson {decision.tier} on {decision.surface} ({decision.entity_id})",
+            "summary": f"Bastion {decision.tier} on {decision.surface} ({decision.entity_id})",
             "source": decision.target_id,
             "severity": pd_sev,
             "component": decision.surface,
@@ -246,10 +246,10 @@ class AlertHook:
     name: str = "custom"
     kind: str = "custom"
 
-    def matches(self, decision: AldersonDecision) -> bool:
+    def matches(self, decision: BastionDecision) -> bool:
         return decision.tier in {"auto_block", "incident_page"}
 
-    def handle(self, decision: AldersonDecision) -> None:
+    def handle(self, decision: BastionDecision) -> None:
         raise NotImplementedError
 
 
@@ -258,7 +258,7 @@ class CallbackHook(AlertHook):
 
     def __init__(
         self,
-        fn: Callable[[AldersonDecision], None],
+        fn: Callable[[BastionDecision], None],
         *,
         name: str = "callback",
         tiers: tuple[str, ...] = ("auto_block", "incident_page"),
@@ -272,7 +272,7 @@ class CallbackHook(AlertHook):
         self.surfaces = surfaces
         self.tenants = tenants
 
-    def matches(self, decision: AldersonDecision) -> bool:
+    def matches(self, decision: BastionDecision) -> bool:
         if self.tiers and "*" not in self.tiers and decision.tier not in self.tiers:
             return False
         if self.surfaces and "*" not in self.surfaces and decision.surface not in self.surfaces:
@@ -281,7 +281,7 @@ class CallbackHook(AlertHook):
             return False
         return True
 
-    def handle(self, decision: AldersonDecision) -> None:
+    def handle(self, decision: BastionDecision) -> None:
         self._fn(decision)
 
 
@@ -309,15 +309,15 @@ class _BuiltinWorkerSlot:
         self.stats = _HookStats()
         self._lock = threading.Lock()
         self._cooldowns: dict[tuple[str, str, str], float] = {}
-        self._q: queue.Queue[AldersonDecision | None] = queue.Queue(maxsize=queue_capacity)
+        self._q: queue.Queue[BastionDecision | None] = queue.Queue(maxsize=queue_capacity)
         self._thread = threading.Thread(
             target=self._run,
-            name=f"alderson-hook-{cfg.name}",
+            name=f"bastion-hook-{cfg.name}",
             daemon=True,
         )
         self._thread.start()
 
-    def try_enqueue(self, decision: AldersonDecision, *, bypass_filters: bool = False) -> bool:
+    def try_enqueue(self, decision: BastionDecision, *, bypass_filters: bool = False) -> bool:
         if not bypass_filters and not matches_filters(self.cfg, decision):
             return False
         if not bypass_filters and self.cfg.cooldown_sec > 0.0:
@@ -378,7 +378,7 @@ class _BuiltinWorkerSlot:
             finally:
                 self._q.task_done()
 
-    def _deliver_webhook(self, decision: AldersonDecision) -> bool:
+    def _deliver_webhook(self, decision: BastionDecision) -> bool:
         assert self.cfg.url is not None
         payload = format_payload(decision, self.cfg.format, routing_key=self.cfg.routing_key)
         body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
@@ -387,21 +387,21 @@ class _BuiltinWorkerSlot:
         headers: dict[str, str] = {}
         for k, v in self.cfg.headers.items():
             kl = k.lower()
-            if kl.startswith("x-alderson-") or kl == "content-type":
+            if kl.startswith("x-bastion-") or kl == "content-type":
                 continue
             headers[k] = v
         headers.update(
             {
                 "Content-Type": "application/json",
-                "User-Agent": "alderson-python/3.0.0",
-                "X-Alderson-Event": "alert",
-                "X-Alderson-Tier": decision.tier,
-                "X-Alderson-Timestamp": ts_str,
+                "User-Agent": "bastion-python/0.1.0",
+                "X-Bastion-Event": "alert",
+                "X-Bastion-Tier": decision.tier,
+                "X-Bastion-Timestamp": ts_str,
             }
         )
         if self.cfg.secret:
             signed = f"{ts_str}.".encode("ascii") + body
-            headers["X-Alderson-Signature-256"] = f"sha256={hmac_sha256_hex(self.cfg.secret.encode('utf-8'), signed)}"
+            headers["X-Bastion-Signature-256"] = f"sha256={hmac_sha256_hex(self.cfg.secret.encode('utf-8'), signed)}"
 
         attempts = self.cfg.max_retries + 1
         for attempt in range(attempts):
@@ -422,7 +422,7 @@ class _BuiltinWorkerSlot:
             time.sleep(0.15 * (1 << min(attempt, 4)))
         return False
 
-    def _deliver_jsonl(self, decision: AldersonDecision) -> bool:
+    def _deliver_jsonl(self, decision: BastionDecision) -> bool:
         assert self.cfg.path is not None
         payload = format_payload(decision, self.cfg.format, routing_key=self.cfg.routing_key)
         line = json.dumps(payload, separators=(",", ":")) + "\n"
@@ -494,7 +494,7 @@ class HookDispatcher:
             if _has_unresolved_env(hv):
                 raise ValueError(f"Hook '{resolved.name}' header '{hk}' contains unresolved environment variable placeholder")
 
-        allow_metadata = os.environ.get("ALDERSON_ALLOW_METADATA_WEBHOOKS", "").lower() in {"1", "true"}
+        allow_metadata = os.environ.get("BASTION_ALLOW_METADATA_WEBHOOKS", "").lower() in {"1", "true"}
         if resolved.kind == "webhook":
             if not resolved.url:
                 raise ValueError(f"Webhook hook '{resolved.name}' requires an http:// or https:// url")
@@ -518,20 +518,20 @@ class HookDispatcher:
         with self._lock:
             self._builtin.append(_BuiltinWorkerSlot(resolved, self._queue_capacity))
 
-    def add_hook(self, hook: AlertHook | Callable[[AldersonDecision], None]) -> None:
+    def add_hook(self, hook: AlertHook | Callable[[BastionDecision], None]) -> None:
         wrapped = hook if isinstance(hook, AlertHook) else CallbackHook(hook)
         with self._lock:
             self._custom.append(_CustomHookSlot(wrapped))
 
-    def emit(self, decision: AldersonDecision) -> int:
+    def emit(self, decision: BastionDecision) -> int:
         return self._emit_filtered(decision, only_hook=None, bypass_filters=False)
 
     def emit_test(self, hook_name: str | None = None, tenant_id: str = "default") -> dict[str, object]:
-        from alderson.runtime import AldersonDecision
+        from bastion.runtime import BastionDecision
 
         now_ts = time.time()
-        synthetic = AldersonDecision(
-            entity_id="alderson-hook-test",
+        synthetic = BastionDecision(
+            entity_id="bastion-hook-test",
             target_id="route:/v1/hooks/test",
             ts=now_ts,
             dt_sec=0.0,
@@ -562,7 +562,7 @@ class HookDispatcher:
 
     def _emit_filtered(
         self,
-        decision: AldersonDecision,
+        decision: BastionDecision,
         *,
         only_hook: str | None,
         bypass_filters: bool,
@@ -684,11 +684,11 @@ class HookDispatcher:
     def prometheus_lines(self) -> list[str]:
         totals = self.summary_counts()
         lines = [
-            "# HELP alderson_hooks_configured Configured alert hooks",
-            "# TYPE alderson_hooks_configured gauge",
-            f"alderson_hooks_configured {totals['configured']}",
-            "# HELP alderson_hook_deliveries_total Hook delivery outcomes",
-            "# TYPE alderson_hook_deliveries_total counter",
+            "# HELP bastion_hooks_configured Configured alert hooks",
+            "# TYPE bastion_hooks_configured gauge",
+            f"bastion_hooks_configured {totals['configured']}",
+            "# HELP bastion_hook_deliveries_total Hook delivery outcomes",
+            "# TYPE bastion_hook_deliveries_total counter",
         ]
         with self._lock:
             builtin = list(self._builtin)
@@ -698,11 +698,11 @@ class HookDispatcher:
             with slot._lock:
                 st = slot.stats.to_dict()
             for status in ("delivered", "failed", "dropped", "deduped"):
-                lines.append(f'alderson_hook_deliveries_total{{hook="{name}",status="{status}"}} {st[status]}')
+                lines.append(f'bastion_hook_deliveries_total{{hook="{name}",status="{status}"}} {st[status]}')
         for cslot in custom:
             name = _escape_prom_label(cslot.hook.name)
             with cslot._lock:
                 st = cslot.stats.to_dict()
             for status in ("delivered", "failed"):
-                lines.append(f'alderson_hook_deliveries_total{{hook="{name}",status="{status}"}} {st[status]}')
+                lines.append(f'bastion_hook_deliveries_total{{hook="{name}",status="{status}"}} {st[status]}')
         return lines

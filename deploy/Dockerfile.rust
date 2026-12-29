@@ -1,9 +1,9 @@
-# Native Rust Alderson Sidecar (`aldersond`) — Envoy ext_authz gRPC + HTTP/OCSF/Prometheus
+# Native Rust Bastion Sidecar (`bastiond`) — Envoy ext_authz gRPC + HTTP/OCSF/Prometheus
 FROM rust:1-bookworm AS builder
 
 WORKDIR /build
-COPY rust/aldersond/Cargo.toml rust/aldersond/Cargo.lock* ./
-COPY rust/aldersond/src ./src
+COPY rust/bastiond/Cargo.toml rust/bastiond/Cargo.lock* ./
+COPY rust/bastiond/src ./src
 RUN cargo build --release
 
 FROM debian:bookworm-slim AS runtime
@@ -18,7 +18,7 @@ ARG ORT_SHA256_AARCH64=81a46251dd90da4122f4b9ceb4433f836fbc79ee1eddffca7c09033af
 # When overriding ORT_VERSION, pass the tarball digest for the build architecture here.
 ARG ORT_SHA256=""
 
-# The library must match the architecture `aldersond` was compiled for, so read it from this
+# The library must match the architecture `bastiond` was compiled for, so read it from this
 # stage rather than from TARGETARCH, which the classic builder leaves unset.
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
     && case "$(uname -m)" in \
@@ -38,15 +38,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && ldconfig \
     && rm -rf /tmp/ort.tgz /tmp/onnxruntime-* /var/lib/apt/lists/* \
     && apt-get purge -y curl && apt-get autoremove -y \
-    && groupadd --system alderson && useradd --system --gid alderson --home-dir /app --shell /usr/sbin/nologin alderson
+    && groupadd --system bastion && useradd --system --gid bastion --home-dir /app --shell /usr/sbin/nologin bastion
 
 WORKDIR /app
-COPY --from=builder /build/target/release/aldersond /usr/local/bin/aldersond
-RUN chown -R alderson:alderson /app
+COPY --from=builder /build/target/release/bastiond /usr/local/bin/bastiond
+RUN chown -R bastion:bastion /app
 
 ENV ORT_DYLIB_PATH=/usr/local/lib/libonnxruntime.so
 EXPOSE 8080 50051
 
-USER alderson
+USER bastion
 
-ENTRYPOINT ["/usr/local/bin/aldersond", "--bundle", "/models/onnx", "--precision", "default", "--threads", "2", "--workers", "2", "--http-port", "8080", "--grpc-port", "50051"]
+ENTRYPOINT ["/usr/local/bin/bastiond", "--bundle", "/models/onnx", "--precision", "default", "--threads", "2", "--workers", "2", "--http-port", "8080", "--grpc-port", "50051"]

@@ -1,5 +1,5 @@
 //! Comprehensive zero-ReDoS HTTP canonicalizer, multi-layer WAF lexical verifier,
-//! and provably-safe Stage-0 Zero-Alloc Fast-Path for `aldersond`.
+//! and provably-safe Stage-0 Zero-Alloc Fast-Path for `bastiond`.
 //!
 //! Full parity with Python `canonicalizer.py` + `syntax_verifier.py`, implemented in
 //! pure linear-time Rust (`O(N)` regexes, no lookarounds, no external crate dependencies).

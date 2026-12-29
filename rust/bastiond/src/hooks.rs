@@ -1,4 +1,4 @@
-//! Non-blocking alert hook and webhook dispatcher for `aldersond`.
+//! Non-blocking alert hook and webhook dispatcher for `bastiond`.
 //!
 //! Supported built-in sinks:
 //! - `webhook`: Async HTTP/HTTPS POST dispatcher with OCSF, raw decision, Slack, or PagerDuty
@@ -260,7 +260,7 @@ impl HookDispatcher {
         let cap = queue_capacity.unwrap_or(DEFAULT_QUEUE_CAPACITY).max(16);
         let mut builtin = Vec::with_capacity(configs.len());
         let mut workers = Vec::with_capacity(configs.len());
-        let allow_metadata = std::env::var("ALDERSON_ALLOW_METADATA_WEBHOOKS")
+        let allow_metadata = std::env::var("BASTION_ALLOW_METADATA_WEBHOOKS")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
 
@@ -372,7 +372,7 @@ impl HookDispatcher {
                     let client = reqwest::Client::builder()
                         .redirect(reqwest::redirect::Policy::none())
                         .timeout(Duration::from_millis(cfg.timeout_ms.max(100)))
-                        .user_agent(concat!("aldersond/", env!("CARGO_PKG_VERSION")))
+                        .user_agent(concat!("bastiond/", env!("CARGO_PKG_VERSION")))
                         .build()
                         .context("building webhook HTTP client")?;
                     workers.push(tokio::spawn(run_webhook_worker(
@@ -449,7 +449,7 @@ impl HookDispatcher {
             .unwrap_or(0.0);
         let synthetic = ScoreDecision {
             tenant_id: tenant_id.to_string(),
-            entity_id: "alderson-hook-test".to_string(),
+            entity_id: "bastion-hook-test".to_string(),
             target_id: "route:/v1/hooks/test".to_string(),
             ts: now_ts,
             dt_sec: 0.0,
@@ -666,20 +666,20 @@ impl HookDispatcher {
     pub fn prometheus_lines(&self) -> String {
         let (configured, _, _, _, _) = self.summary_counts();
         let mut out = format!(
-            "# HELP alderson_hooks_configured Configured alert hooks\n\
-             # TYPE alderson_hooks_configured gauge\n\
-             alderson_hooks_configured {}\n\
-             # HELP alderson_hook_deliveries_total Hook delivery outcomes\n\
-             # TYPE alderson_hook_deliveries_total counter\n",
+            "# HELP bastion_hooks_configured Configured alert hooks\n\
+             # TYPE bastion_hooks_configured gauge\n\
+             bastion_hooks_configured {}\n\
+             # HELP bastion_hook_deliveries_total Hook delivery outcomes\n\
+             # TYPE bastion_hook_deliveries_total counter\n",
             configured
         );
         for slot in &self.builtin {
             let name = escape_prom_label(&slot.config.name);
             out.push_str(&format!(
-                "alderson_hook_deliveries_total{{hook=\"{}\",status=\"delivered\"}} {}\n\
-                 alderson_hook_deliveries_total{{hook=\"{}\",status=\"failed\"}} {}\n\
-                 alderson_hook_deliveries_total{{hook=\"{}\",status=\"dropped\"}} {}\n\
-                 alderson_hook_deliveries_total{{hook=\"{}\",status=\"deduped\"}} {}\n",
+                "bastion_hook_deliveries_total{{hook=\"{}\",status=\"delivered\"}} {}\n\
+                 bastion_hook_deliveries_total{{hook=\"{}\",status=\"failed\"}} {}\n\
+                 bastion_hook_deliveries_total{{hook=\"{}\",status=\"dropped\"}} {}\n\
+                 bastion_hook_deliveries_total{{hook=\"{}\",status=\"deduped\"}} {}\n",
                 name,
                 slot.counters.delivered.load(Ordering::Relaxed),
                 name,
@@ -694,8 +694,8 @@ impl HookDispatcher {
         for slot in custom_slots.iter() {
             let name = escape_prom_label(slot.hook.name());
             out.push_str(&format!(
-                "alderson_hook_deliveries_total{{hook=\"{}\",status=\"delivered\"}} {}\n\
-                 alderson_hook_deliveries_total{{hook=\"{}\",status=\"failed\"}} {}\n",
+                "bastion_hook_deliveries_total{{hook=\"{}\",status=\"delivered\"}} {}\n\
+                 bastion_hook_deliveries_total{{hook=\"{}\",status=\"failed\"}} {}\n",
                 name,
                 slot.counters.delivered.load(Ordering::Relaxed),
                 name,
@@ -741,7 +741,7 @@ pub fn format_payload(
             let ev_s = escape_slack_mrkdwn(evidence);
             serde_json::json!({
                 "text": format!(
-                    "[Alderson] {} on {} (entity={}, tenant={})",
+                    "[Bastion] {} on {} (entity={}, tenant={})",
                     tier_s, surf_s, ent_s, ten_s
                 ),
                 "blocks": [
@@ -749,7 +749,7 @@ pub fn format_payload(
                         "type": "header",
                         "text": {
                             "type": "plain_text",
-                            "text": format!("Alderson Alert: {}", decision.tier)
+                            "text": format!("Bastion Alert: {}", decision.tier)
                         }
                     },
                     {
@@ -775,9 +775,9 @@ pub fn format_payload(
             };
             let mut body = serde_json::json!({
                 "event_action": "trigger",
-                "dedup_key": format!("alderson:{}:{}:{}", decision.tenant_id, decision.entity_id, decision.surface),
+                "dedup_key": format!("bastion:{}:{}:{}", decision.tenant_id, decision.entity_id, decision.surface),
                 "payload": {
-                    "summary": format!("Alderson {} on {} ({})", decision.tier, decision.surface, decision.entity_id),
+                    "summary": format!("Bastion {} on {} ({})", decision.tier, decision.surface, decision.entity_id),
                     "source": decision.target_id,
                     "severity": pd_sev,
                     "component": decision.surface,
@@ -893,20 +893,20 @@ async fn run_webhook_worker(
             let mut req = client.post(&url);
             for (k, v) in &cfg.headers {
                 let kl = k.to_ascii_lowercase();
-                if kl.starts_with("x-alderson-") || kl == "content-type" {
+                if kl.starts_with("x-bastion-") || kl == "content-type" {
                     continue;
                 }
                 req = req.header(k, v);
             }
             req = req
                 .header("Content-Type", "application/json")
-                .header("X-Alderson-Event", "alert")
-                .header("X-Alderson-Tier", &decision.tier)
-                .header("X-Alderson-Timestamp", &ts_str)
+                .header("X-Bastion-Event", "alert")
+                .header("X-Bastion-Tier", &decision.tier)
+                .header("X-Bastion-Timestamp", &ts_str)
                 .body(body_bytes.clone());
 
             if let Some(ref sig) = sig_header {
-                req = req.header("X-Alderson-Signature-256", sig);
+                req = req.header("X-Bastion-Signature-256", sig);
             }
 
             let retryable = match req.send().await {
@@ -1101,12 +1101,12 @@ mod tests {
                             return StatusCode::INTERNAL_SERVER_ERROR;
                         }
                         let sig = headers
-                            .get("x-alderson-signature-256")
+                            .get("x-bastion-signature-256")
                             .and_then(|v| v.to_str().ok())
                             .unwrap_or("")
                             .to_string();
                         let ts = headers
-                            .get("x-alderson-timestamp")
+                            .get("x-bastion-timestamp")
                             .and_then(|v| v.to_str().ok())
                             .unwrap_or("")
                             .to_string();
@@ -1138,10 +1138,10 @@ mod tests {
 
         let secret = "super-secret-signing-key";
         let mut headers = HashMap::new();
-        headers.insert("X-Custom-Source".to_string(), "alderson-ci".to_string());
+        headers.insert("X-Custom-Source".to_string(), "bastion-ci".to_string());
 
         let jsonl_path = std::env::temp_dir().join(format!(
-            "alderson-hooks-test-{}.jsonl",
+            "bastion-hooks-test-{}.jsonl",
             std::process::id()
         ));
         let _ = std::fs::remove_file(&jsonl_path);
@@ -1211,7 +1211,7 @@ mod tests {
             let received = state.received.lock().unwrap();
             assert_eq!(received.len(), 1);
             let item = &received[0];
-            assert_eq!(item.custom, "alderson-ci");
+            assert_eq!(item.custom, "bastion-ci");
             let mut msg = Vec::new();
             msg.extend_from_slice(item.ts.as_bytes());
             msg.push(b'.');
@@ -1228,8 +1228,8 @@ mod tests {
         assert_eq!(status["totals"]["delivered"], 3);
         assert_eq!(status["totals"]["deduped"], 1);
         let prom = dispatcher.prometheus_lines();
-        assert!(prom.contains("alderson_hooks_configured 2"));
-        assert!(prom.contains("alderson_hook_deliveries_total{hook=\"siem-webhook\",status=\"delivered\"} 1"));
+        assert!(prom.contains("bastion_hooks_configured 2"));
+        assert!(prom.contains("bastion_hook_deliveries_total{hook=\"siem-webhook\",status=\"delivered\"} 1"));
 
         let jsonl_lines = std::fs::read_to_string(&jsonl_path).unwrap();
         assert_eq!(jsonl_lines.lines().count(), 2);
@@ -1246,7 +1246,7 @@ mod tests {
             "http://169.254.169.254/latest/meta-data/",
             "http://metadata.google.internal/computeMetadata/v1/",
             "http://100.100.100.200/latest/meta-data/",
-            "https://hooks.slack.com/services/${ALDERSON_UNSET_VAR_XYZ}",
+            "https://hooks.slack.com/services/${BASTION_UNSET_VAR_XYZ}",
         ] {
             let err = HookDispatcher::start(
                 vec![HookConfig {
@@ -1282,7 +1282,7 @@ mod tests {
                 surfaces: Vec::new(),
                 tenants: Vec::new(),
                 headers: HashMap::new(),
-                secret: Some("${ALDERSON_MISSING_SECRET_XYZ}".to_string()),
+                secret: Some("${BASTION_MISSING_SECRET_XYZ}".to_string()),
                 routing_key: None,
                 timeout_ms: 1000,
                 max_retries: 0,
@@ -1296,7 +1296,7 @@ mod tests {
         let mut hdrs = HashMap::new();
         hdrs.insert("Authorization".to_string(), "Bearer super-secret".to_string());
         hdrs.insert("Cookie".to_string(), "sid=abc123".to_string());
-        hdrs.insert("X-Custom-Source".to_string(), "alderson-test".to_string());
+        hdrs.insert("X-Custom-Source".to_string(), "bastion-test".to_string());
         let d = HookDispatcher::start(
             vec![HookConfig {
                 name: "slack".to_string(),
@@ -1323,7 +1323,7 @@ mod tests {
         assert!(!target.contains("SECRET_TOKEN"));
         assert_eq!(st["hooks"][0]["headers"]["Authorization"], "***");
         assert_eq!(st["hooks"][0]["headers"]["Cookie"], "***");
-        assert_eq!(st["hooks"][0]["headers"]["X-Custom-Source"], "alderson-test");
+        assert_eq!(st["hooks"][0]["headers"]["X-Custom-Source"], "bastion-test");
         d.shutdown_and_flush(Duration::from_secs(1)).await;
 
         // 3. Slack mrkdwn escaping and Prometheus newline label escaping

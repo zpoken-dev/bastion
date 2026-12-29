@@ -1,9 +1,9 @@
 [package]
-name = "aldersond"
-version = "3.0.0"
+name = "bastiond"
+version = "0.1.0"
 edition = "2021"
 rust-version = "1.88"
-description = "Alderson native Rust ONNX Runtime + Envoy ext_authz gRPC/HTTP streaming security sidecar"
+description = "Bastion native Rust ONNX Runtime + Envoy ext_authz gRPC/HTTP streaming security sidecar"
 
 [dependencies]
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["load-dynamic", "std"] }

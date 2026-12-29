@@ -1,5 +1,5 @@
 {
-  "schema_version": "alderson.eval.sql_in_text.v1",
+  "schema_version": "bastion.eval.sql_in_text.v1",
   "description": "Evaluation suite for SQL-in-text false positives, real SQL injection detection, prose-smuggling bypass resistance, and multi-turn state-taint immunity.",
   "cases": [
     {

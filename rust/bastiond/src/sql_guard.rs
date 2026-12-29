@@ -1,4 +1,4 @@
-//! High-precision SQL lexical checker and prose-context guard for `aldersond`.
+//! High-precision SQL lexical checker and prose-context guard for `bastiond`.
 //!
 //! Prevents false positives when SQL terms or snippets appear inside English text,
 //! developer comments, markdown code blocks, or documentation while keeping strict

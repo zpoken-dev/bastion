@@ -12,7 +12,7 @@ use prost::Message;
 use tonic::codegen::{http, Body, StdError};
 use tonic::{Request, Response, Status};
 
-use crate::engine::{AldersonSidecar, ScoreEventRequest};
+use crate::engine::{BastionSidecar, ScoreEventRequest};
 use crate::sql_guard::head_tail_utf8;
 
 #[derive(Clone, PartialEq, Message)]
@@ -282,12 +282,12 @@ impl Enforcement {
 
     pub fn prometheus_lines(&self) -> String {
         format!(
-            "# HELP alderson_shadow_mode 1 when ext_authz runs observe-only and never denies\n\
-             # TYPE alderson_shadow_mode gauge\n\
-             alderson_shadow_mode {}\n\
-             # HELP alderson_shadow_would_block_total ext_authz checks that enforcement would have denied\n\
-             # TYPE alderson_shadow_would_block_total counter\n\
-             alderson_shadow_would_block_total {}\n",
+            "# HELP bastion_shadow_mode 1 when ext_authz runs observe-only and never denies\n\
+             # TYPE bastion_shadow_mode gauge\n\
+             bastion_shadow_mode {}\n\
+             # HELP bastion_shadow_would_block_total ext_authz checks that enforcement would have denied\n\
+             # TYPE bastion_shadow_would_block_total counter\n\
+             bastion_shadow_would_block_total {}\n",
             u8::from(self.shadow),
             self.shadow_would_block.load(Ordering::Relaxed),
         )
@@ -296,19 +296,19 @@ impl Enforcement {
 
 #[derive(Clone)]
 pub struct EnvoyAuthzService {
-    sidecar: Arc<AldersonSidecar>,
+    sidecar: Arc<BastionSidecar>,
     trust_forwarded_headers: bool,
     enforcement: Enforcement,
 }
 
 impl EnvoyAuthzService {
     #[allow(dead_code)]
-    pub fn new(sidecar: Arc<AldersonSidecar>) -> Self {
+    pub fn new(sidecar: Arc<BastionSidecar>) -> Self {
         Self::with_options(sidecar, false, Enforcement::default())
     }
 
     pub fn with_options(
-        sidecar: Arc<AldersonSidecar>,
+        sidecar: Arc<BastionSidecar>,
         trust_forwarded_headers: bool,
         enforcement: Enforcement,
     ) -> Self {
@@ -421,14 +421,14 @@ impl EnvoyAuthzService {
         let dec = tokio::task::spawn_blocking(move || sidecar.score_event(&score_req))
             .await
             .map_err(|e| Status::internal(format!("worker join error: {}", e)))?
-            .map_err(|e| Status::internal(format!("alderson score error: {}", e)))?;
+            .map_err(|e| Status::internal(format!("bastion score error: {}", e)))?;
 
         let (deny, would_block) = self.enforcement.outcome(&dec.tier);
         let resp = if deny {
             // Do NOT leak internal score, latency, or rule evidence to external callers in 403 responses.
             let denied_hdrs = vec![HeaderValueOption {
                 header: Some(HeaderValue {
-                    key: "x-alderson-tier".to_string(),
+                    key: "x-bastion-tier".to_string(),
                     value: dec.tier.clone(),
                 }),
             }];
@@ -440,26 +440,26 @@ impl EnvoyAuthzService {
                 http_response: Some(HttpResponse::DeniedResponse(DeniedHttpResponse {
                     status: Some(HttpStatus { code: 403 }),
                     headers: denied_hdrs,
-                    body: "Blocked by Alderson Security Sidecar".to_string(),
+                    body: "Blocked by Bastion Security Sidecar".to_string(),
                 })),
             }
         } else {
             let mut ok_hdrs = vec![
                 HeaderValueOption {
                     header: Some(HeaderValue {
-                        key: "x-alderson-tier".to_string(),
+                        key: "x-bastion-tier".to_string(),
                         value: dec.tier.clone(),
                     }),
                 },
                 HeaderValueOption {
                     header: Some(HeaderValue {
-                        key: "x-alderson-score".to_string(),
+                        key: "x-bastion-score".to_string(),
                         value: format!("{:.4}", dec.entity_score),
                     }),
                 },
                 HeaderValueOption {
                     header: Some(HeaderValue {
-                        key: "x-alderson-latency-ms".to_string(),
+                        key: "x-bastion-latency-ms".to_string(),
                         value: format!("{:.3}", dec.latency_ms),
                     }),
                 },
@@ -468,7 +468,7 @@ impl EnvoyAuthzService {
                 // Shadow mode: let the request through but tell the upstream it would have been denied.
                 ok_hdrs.push(HeaderValueOption {
                     header: Some(HeaderValue {
-                        key: "x-alderson-shadow-would-block".to_string(),
+                        key: "x-bastion-shadow-would-block".to_string(),
                         value: "true".to_string(),
                     }),
                 });
@@ -556,7 +556,7 @@ mod tests {
         assert_eq!(e.outcome("verify"), (false, false));
         assert_eq!(e.shadow_would_block.load(Ordering::Relaxed), 2);
         let prom = e.prometheus_lines();
-        assert!(prom.contains("alderson_shadow_mode 1\n"));
-        assert!(prom.contains("alderson_shadow_would_block_total 2\n"));
+        assert!(prom.contains("bastion_shadow_mode 1\n"));
+        assert!(prom.contains("bastion_shadow_would_block_total 2\n"));
     }
 }

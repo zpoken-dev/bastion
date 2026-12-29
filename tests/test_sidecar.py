@@ -1,4 +1,4 @@
-"""Unit tests for the Alderson zero-PyTorch ONNX runtime, normalizer, and alert hooks."""
+"""Unit tests for the Bastion zero-PyTorch ONNX runtime, normalizer, and alert hooks."""
 
 from __future__ import annotations
 
@@ -16,21 +16,21 @@ from pathlib import Path
 
 import pytest
 
-from alderson.canonicalizer import canonicalize_log, scrub_pii
-from alderson.hooks import (
+from bastion.canonicalizer import canonicalize_log, scrub_pii
+from bastion.hooks import (
     HookConfig,
     HookDispatcher,
     expand_env_vars,
     format_payload,
     hmac_sha256_hex,
 )
-from alderson.calibration import AlertTier, EntityRiskAccumulator
-from alderson.runtime import AldersonDecision, _is_loopback_peer, create_http_server
-from alderson.syntax_verifier import is_sql_in_prose_context, verify_http_syntax
+from bastion.calibration import AlertTier, EntityRiskAccumulator
+from bastion.runtime import BastionDecision, _is_loopback_peer, create_http_server
+from bastion.syntax_verifier import is_sql_in_prose_context, verify_http_syntax
 
 
-def _sample_decision(tier: str = "auto_block", surface: str = "http_waf", tenant: str = "acme", ts: float = 1000.0) -> AldersonDecision:
-    return AldersonDecision(
+def _sample_decision(tier: str = "auto_block", surface: str = "http_waf", tenant: str = "acme", ts: float = 1000.0) -> BastionDecision:
+    return BastionDecision(
         entity_id="203.0.113.99",
         target_id="route:/search",
         ts=ts,
@@ -117,9 +117,9 @@ def test_hook_hmac_env_expansion_and_payload_formats(monkeypatch: pytest.MonkeyP
         == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
     )
 
-    monkeypatch.setenv("ALDERSON_TEST_TOKEN", "tok-abc123")
-    assert expand_env_vars("Bearer ${ALDERSON_TEST_TOKEN}") == "Bearer tok-abc123"
-    assert expand_env_vars("${ALDERSON_MISSING_VAR}") == "${ALDERSON_MISSING_VAR}"
+    monkeypatch.setenv("BASTION_TEST_TOKEN", "tok-abc123")
+    assert expand_env_vars("Bearer ${BASTION_TEST_TOKEN}") == "Bearer tok-abc123"
+    assert expand_env_vars("${BASTION_MISSING_VAR}") == "${BASTION_MISSING_VAR}"
 
     dec = _sample_decision()
     slack = format_payload(dec, "slack")
@@ -154,8 +154,8 @@ def test_webhook_jsonl_and_callback_dispatcher(tmp_path: Path) -> None:
             with lock:
                 received.append(
                     (
-                        self.headers.get("X-Alderson-Signature-256", ""),
-                        self.headers.get("X-Alderson-Timestamp", ""),
+                        self.headers.get("X-Bastion-Signature-256", ""),
+                        self.headers.get("X-Bastion-Timestamp", ""),
                         self.headers.get("X-Custom-Source", ""),
                         body,
                     )
@@ -186,7 +186,7 @@ def test_webhook_jsonl_and_callback_dispatcher(tmp_path: Path) -> None:
                         "tiers": ["auto_block", "incident_page"],
                         "headers": {
                             "Authorization": "Bearer top-secret",
-                            "X-Custom-Source": "alderson-pytest",
+                            "X-Custom-Source": "bastion-pytest",
                         },
                         "secret": secret,
                         "timeout_ms": 2000,
@@ -229,13 +229,13 @@ def test_webhook_jsonl_and_callback_dispatcher(tmp_path: Path) -> None:
         # Sensitive Authorization header and webhook URL secret path must be redacted in status()
         wh_entry = next(h for h in status["hooks"] if h["name"] == "siem-webhook")  # type: ignore[union-attr]
         assert wh_entry["headers"]["Authorization"] == "***"  # type: ignore[index]
-        assert wh_entry["headers"]["X-Custom-Source"] == "alderson-pytest"  # type: ignore[index]
+        assert wh_entry["headers"]["X-Custom-Source"] == "bastion-pytest"  # type: ignore[index]
         assert wh_entry["target"] == f"http://127.0.0.1:{port}/<redacted>"  # type: ignore[index]
         assert wh_entry["signed"] is True
 
         assert len(received) == 1
         sig, ts_str, custom_hdr, raw_body = received[0]
-        assert custom_hdr == "alderson-pytest"
+        assert custom_hdr == "bastion-pytest"
         expected_sig = f"sha256={hmac_sha256_hex(secret.encode('utf-8'), f'{ts_str}.'.encode('ascii') + raw_body)}"
         assert sig == expected_sig
 
@@ -248,8 +248,8 @@ def test_webhook_jsonl_and_callback_dispatcher(tmp_path: Path) -> None:
         assert len(callback_seen) == 2
 
         prom = "\n".join(dispatcher.prometheus_lines())
-        assert "alderson_hooks_configured 3" in prom
-        assert 'alderson_hook_deliveries_total{hook="siem-webhook",status="delivered"} 1' in prom
+        assert "bastion_hooks_configured 3" in prom
+        assert 'bastion_hook_deliveries_total{hook="siem-webhook",status="delivered"} 1' in prom
     finally:
         dispatcher.close()
         srv.shutdown()
@@ -257,9 +257,9 @@ def test_webhook_jsonl_and_callback_dispatcher(tmp_path: Path) -> None:
 
 
 def test_zero_pytorch_onnx_sidecar_if_bundle_present(tmp_path: Path) -> None:
-    bundle_env = os.environ.get("ALDERSON_TEST_BUNDLE")
+    bundle_env = os.environ.get("BASTION_TEST_BUNDLE")
     if not bundle_env or not Path(bundle_env).exists():
-        pytest.skip("Set ALDERSON_TEST_BUNDLE=/path/to/onnx to run ONNX end-to-end tests")
+        pytest.skip("Set BASTION_TEST_BUNDLE=/path/to/onnx to run ONNX end-to-end tests")
 
     src_dir = str(Path(__file__).resolve().parents[1] / "python" / "src")
     code = f"""
@@ -268,13 +268,13 @@ sys.path.insert(0, {src_dir!r})
 sys.modules['torch'] = None
 sys.modules['transformers'] = None
 
-from alderson import AldersonConfig, AldersonSidecar, EventContextMeta, HookConfig
+from bastion import BastionConfig, BastionSidecar, EventContextMeta, HookConfig
 
 for prec in ('default', 'int8'):
     with tempfile.TemporaryDirectory() as td:
         jsonl_path = td + "/alerts.jsonl"
-        sc = AldersonSidecar(
-            AldersonConfig(
+        sc = BastionSidecar(
+            BastionConfig(
                 bundle_dir={bundle_env!r},
                 precision=prec,
                 intra_op_threads=2,
@@ -302,14 +302,14 @@ for prec in ('default', 'int8'):
         fb = sc.record_feedback("http:GET:none@cold", is_false_positive=True, tenant_id="acme")
         assert fb["is_false_positive"] is True
         prom = sc.prometheus_metrics()
-        assert "alderson_events_total 4" in prom
-        assert "alderson_hooks_configured 2" in prom
+        assert "bastion_events_total 4" in prom
+        assert "bastion_hooks_configured 2" in prom
 
         snap = td + "/state.snapshot.safetensors"
         sc.record_feedback("http_waf", is_false_positive=True, tenant_id="acme", entity_id="allowlisted_bot")
         info = sc.save_snapshot(snap)
         assert info["format"] == "safetensors"
-        sc2 = AldersonSidecar(AldersonConfig(bundle_dir={bundle_env!r}, precision=prec, intra_op_threads=2, load_snapshot_path=snap))
+        sc2 = BastionSidecar(BastionConfig(bundle_dir={bundle_env!r}, precision=prec, intra_op_threads=2, load_snapshot_path=snap))
         d1 = sc.score_event("GET /pricing HTTP/1.1", EventContextMeta(tenant_id="acme", entity_id="u2", ts=20.0, surface="http_waf"))
         d2 = sc2.score_event("GET /pricing HTTP/1.1", EventContextMeta(tenant_id="acme", entity_id="u2", ts=20.0, surface="http_waf"))
         assert abs(d1.entity_score - d2.entity_score) < 1e-5 and d1.tier == d2.tier
@@ -390,13 +390,13 @@ def test_security_hardening_bypasses_and_hook_ssrf() -> None:
         "http://169.254.169.254/latest/meta-data/",
         "http://metadata.google.internal/computeMetadata/v1/",
         "http://100.100.100.200/latest/meta-data/",
-        "https://hooks.slack.com/services/${ALDERSON_UNSET_VAR_XYZ}",
+        "https://hooks.slack.com/services/${BASTION_UNSET_VAR_XYZ}",
     ):
         with pytest.raises(ValueError):
             HookDispatcher([HookConfig(name="bad", kind="webhook", url=bad_url)])
 
     with pytest.raises(ValueError):
-        HookDispatcher([HookConfig(name="bad-sec", kind="webhook", url="https://example.com/h", secret="${ALDERSON_UNSET_SECRET_XYZ}")])
+        HookDispatcher([HookConfig(name="bad-sec", kind="webhook", url="https://example.com/h", secret="${BASTION_UNSET_SECRET_XYZ}")])
 
     dec = _sample_decision()
     dec.entity_id = "<https://evil.test|click>"
@@ -439,7 +439,7 @@ def test_feedback_allowlist_expires_is_capped_and_never_overrides_syntax_blocks(
 
 
 class _StubSidecar:
-    """Just enough of AldersonSidecar for the HTTP layer; no model needed."""
+    """Just enough of BastionSidecar for the HTTP layer; no model needed."""
 
     def __init__(self, tier: str = "allow") -> None:
         self.tier = tier
@@ -452,7 +452,7 @@ class _StubSidecar:
         return {"status": "ok"}
 
     def prometheus_metrics(self) -> str:
-        return "alderson_events_total 0\n"
+        return "bastion_events_total 0\n"
 
     def hooks_status(self) -> dict[str, object]:
         return {"configured": 0}
@@ -532,7 +532,7 @@ def test_shadow_mode_never_denies_ext_authz_and_counts_would_blocks() -> None:
             assert code == 200 and body["blocked"] is False and body["would_block"] is True
         with urllib.request.urlopen(base + "/metrics", timeout=5) as r:
             prom = r.read().decode("utf-8")
-        assert "alderson_shadow_mode 1\n" in prom and "alderson_shadow_would_block_total 2\n" in prom
+        assert "bastion_shadow_mode 1\n" in prom and "bastion_shadow_would_block_total 2\n" in prom
         assert _call(base + "/healthz")[1]["enforcement"] == "shadow"
     finally:
         srv.shutdown()
