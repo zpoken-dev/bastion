@@ -118,6 +118,9 @@ jobs:
           curl -s -X POST http://127.0.0.1:8081/v1/envoy/ext_authz -H "X-Original-Method: GET" -H "X-Original-Uri: $sqli" \
             | python -c 'import json,sys; d=json.load(sys.stdin); assert d["blocked"] is False and d["would_block"] is True, d'
           curl -s http://127.0.0.1:8081/metrics | grep -x 'bastion_shadow_would_block_total 1'
+      - name: Shared state, restarts, response actions and API token (live)
+        if: matrix.image == 'rust'
+        run: tests/integration/run.sh bastion-smoke models/bastion/onnx
       - name: Container logs
         if: failure()
         run: |

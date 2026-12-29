@@ -135,28 +135,42 @@ pub struct EnvoyAuthzService {
     sidecar: Arc<BastionSidecar>,
     trust_forwarded_headers: bool,
     enforcement: Enforcement,
+    /// When set, Check calls must carry `x-bastion-api-key: <token>` metadata.
+    api_token: Option<Arc<str>>,
 }
 
 impl EnvoyAuthzService {
     #[allow(dead_code)]
     pub fn new(sidecar: Arc<BastionSidecar>) -> Self {
-        Self::with_options(sidecar, false, Enforcement::default())
+        Self::with_options(sidecar, false, Enforcement::default(), None)
     }
 
     pub fn with_options(
         sidecar: Arc<BastionSidecar>,
         trust_forwarded_headers: bool,
         enforcement: Enforcement,
+        api_token: Option<Arc<str>>,
     ) -> Self {
         Self {
             sidecar,
             trust_forwarded_headers,
             enforcement,
+            api_token,
         }
     }
 
     #[allow(clippy::result_large_err)]
     async fn handle_check(&self, req: Request<CheckRequest>) -> Result<Response<CheckResponse>, Status> {
+        if let Some(expected) = &self.api_token {
+            let provided = req
+                .metadata()
+                .get("x-bastion-api-key")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if !bastion_core::envoy::token_matches(expected, provided.trim()) {
+                return Err(Status::unauthenticated("missing or wrong x-bastion-api-key"));
+            }
+        }
         let cr = req.into_inner();
         let attrs = cr
             .attributes
@@ -239,6 +253,7 @@ impl EnvoyAuthzService {
         }
         let raw_log = build_envoy_raw_http(&method, &path, hdr_pairs, &body_cow);
 
+        let entity_key = format!("{}|{}", tenant_id, actor_id);
         let score_req = ScoreEventRequest {
             raw: raw_log,
             entity_id: actor_id,
@@ -259,56 +274,41 @@ impl EnvoyAuthzService {
             .map_err(|e| Status::internal(format!("worker join error: {}", e)))?
             .map_err(|e| Status::internal(format!("bastion score error: {}", e)))?;
 
-        let (deny, would_block) = self.enforcement.outcome(&dec.tier);
-        let resp = if deny {
-            // Do NOT leak internal score, latency, or rule evidence to external callers in 403 responses.
-            let denied_hdrs = vec![HeaderValueOption {
-                header: Some(HeaderValue {
-                    key: "x-bastion-tier".to_string(),
-                    value: dec.tier.clone(),
-                }),
-            }];
+        let out = self
+            .enforcement
+            .decide(&dec.tier, &entity_key, &path, bastion_core::envoy::wall_clock_secs());
+        let to_options = |hdrs: &[(String, String)]| -> Vec<HeaderValueOption> {
+            hdrs.iter()
+                .map(|(k, v)| HeaderValueOption {
+                    header: Some(HeaderValue {
+                        key: k.clone(),
+                        value: v.clone(),
+                    }),
+                })
+                .collect()
+        };
+        let resp = if out.enforced {
+            // Don't leak internal scores, latency or rule evidence to the client.
             CheckResponse {
                 status: Some(RpcStatus {
                     code: 7,
-                    message: "Request blocked by security policy".to_string(),
+                    message: "Request stopped by security policy".to_string(),
                 }),
                 http_response: Some(HttpResponse::DeniedResponse(DeniedHttpResponse {
-                    status: Some(HttpStatus { code: 403 }),
-                    headers: denied_hdrs,
-                    body: "Blocked by Bastion Security Sidecar".to_string(),
+                    status: Some(HttpStatus {
+                        code: i32::from(out.status),
+                    }),
+                    headers: to_options(&out.headers),
+                    body: out.body.to_string(),
                 })),
             }
         } else {
-            let mut ok_hdrs = vec![
-                HeaderValueOption {
-                    header: Some(HeaderValue {
-                        key: "x-bastion-tier".to_string(),
-                        value: dec.tier.clone(),
-                    }),
-                },
-                HeaderValueOption {
-                    header: Some(HeaderValue {
-                        key: "x-bastion-score".to_string(),
-                        value: format!("{:.4}", dec.entity_score),
-                    }),
-                },
-                HeaderValueOption {
-                    header: Some(HeaderValue {
-                        key: "x-bastion-latency-ms".to_string(),
-                        value: format!("{:.3}", dec.latency_ms),
-                    }),
-                },
-            ];
-            if would_block {
-                // Shadow mode: let the request through but tell the upstream it would have been denied.
-                ok_hdrs.push(HeaderValueOption {
-                    header: Some(HeaderValue {
-                        key: "x-bastion-shadow-would-block".to_string(),
-                        value: "true".to_string(),
-                    }),
-                });
-            }
+            // Headers for the upstream request: tier, action, shadow markers, score and latency.
+            let mut ok_hdrs = to_options(&out.headers);
+            ok_hdrs.extend(to_options(&[
+                ("x-bastion-score".to_string(), format!("{:.4}", dec.entity_score)),
+                ("x-bastion-latency-ms".to_string(), format!("{:.3}", dec.latency_ms)),
+            ]));
             CheckResponse {
                 status: Some(RpcStatus {
                     code: 0,

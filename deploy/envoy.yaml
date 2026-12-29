@@ -34,6 +34,10 @@ static_resources:
                         envoy_grpc:
                           cluster_name: bastion_authz_grpc
                         timeout: 0.05s
+                        # With BASTION_API_TOKEN set on the sidecar, send it with every Check call:
+                        # initial_metadata:
+                        #   - key: x-bastion-api-key
+                        #     value: "<the token>"
                   - name: envoy.filters.http.router
                     typed_config:
                       "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router

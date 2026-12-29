@@ -18,7 +18,7 @@ COPY --from=builder /wheels /wheels
 RUN pip install --no-cache-dir /wheels/*.whl && rm -rf /wheels \
     && groupadd --system bastion \
     && useradd --system --gid bastion --home-dir /app --shell /usr/sbin/nologin bastion \
-    && chown -R bastion:bastion /app
+    && mkdir -p /var/lib/bastion && chown -R bastion:bastion /app /var/lib/bastion
 
 EXPOSE 8080 50051
 USER bastion

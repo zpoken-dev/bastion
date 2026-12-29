@@ -42,7 +42,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 
 WORKDIR /app
 COPY --from=builder /build/target/release/bastiond /usr/local/bin/bastiond
-RUN chown -R bastion:bastion /app
+# /var/lib/bastion holds --state-file; a named volume mounted there inherits this ownership.
+RUN mkdir -p /var/lib/bastion && chown -R bastion:bastion /app /var/lib/bastion
 
 ENV ORT_DYLIB_PATH=/usr/local/lib/libonnxruntime.so
 EXPOSE 8080 50051

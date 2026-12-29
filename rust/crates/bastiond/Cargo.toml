@@ -21,6 +21,7 @@ mimalloc.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 http.workspace = true
+redis.workspace = true
 
 [dev-dependencies]
 tower.workspace = true

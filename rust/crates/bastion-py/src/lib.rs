@@ -103,6 +103,18 @@ impl Sidecar {
         self.inner.health_json().to_string()
     }
 
+    /// Saves per-tenant state to `path` atomically; returns counts as a JSON string.
+    fn save_state_json(&self, py: Python<'_>, path: PathBuf) -> PyResult<String> {
+        let sc = Arc::clone(&self.inner);
+        py.detach(move || sc.save_state(&path)).map(|v| v.to_string()).map_err(runtime_err)
+    }
+
+    /// Replaces per-tenant state with a file written by `save_state_json`.
+    fn load_state_json(&self, py: Python<'_>, path: PathBuf) -> PyResult<String> {
+        let sc = Arc::clone(&self.inner);
+        py.detach(move || sc.load_state(&path)).map(|v| v.to_string()).map_err(runtime_err)
+    }
+
     fn prometheus_metrics(&self) -> String {
         self.inner.prometheus_metrics()
     }

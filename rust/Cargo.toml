@@ -20,7 +20,9 @@ tower = { version = "0.5", features = ["util"] }
 prost = "0.13"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-half = "2.4"
+half = { version = "2.4", features = ["serde"] }
+postcard = { version = "1", default-features = false, features = ["use-std"] }
+redis = "1"
 regex = "1"
 sha2 = "0.10"
 hex = "0.4"

@@ -192,7 +192,7 @@ fn default_crit() -> f32 {
     0.5
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvidenceItem {
     pub ts: f64,
     pub surface: String,
@@ -724,6 +724,7 @@ impl Detectors {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 struct EntitySlot {
     state_fp16: Vec<f16>,
     first_ts: f64,
@@ -766,6 +767,7 @@ impl EntitySlot {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 struct TenantStore {
     actors: HashMap<String, EntitySlot>,
     actor_order: VecDeque<(String, u64)>,
@@ -931,6 +933,7 @@ impl TenantStore {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 struct TenantRegistry {
     map: HashMap<String, TenantStore>,
     order: VecDeque<String>,
@@ -990,7 +993,7 @@ pub type StepStateOutputs = (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>);
 pub struct BastionSidecar {
     pub manifest: ModelManifest,
     pub precision: String,
-    _env: ort::environment::Environment,
+    _env: Arc<ort::environment::Environment>,
     tokenizer: Tokenizer,
     pad_id: i64,
     detectors: CompiledDetectors,
@@ -1090,18 +1093,7 @@ impl BastionSidecar {
             .map(PathBuf::from)
             .or_else(|| ort_dylib_path.map(|p| p.to_path_buf()))
             .or_else(resolve_default_ort_dylib);
-        let env = if let Some(p) = resolved_dylib {
-            ort::init_from(p)
-                .map_err(|e| anyhow!("ort init_from failed: {}", e))?
-                .with_name("bastion")
-                .build()
-                .map_err(|e| anyhow!("ort env build failed: {}", e))?
-        } else {
-            ort::init()
-                .with_name("bastion")
-                .build()
-                .map_err(|e| anyhow!("ort env build failed: {}", e))?
-        };
+        let env = shared_ort_env(resolved_dylib)?;
 
         let n_w = num_workers.max(1);
         let mut workers = Vec::with_capacity(n_w);
@@ -1998,6 +1990,9 @@ impl BastionSidecar {
             target_id: String,
             now_ts: f64,
             syntax_flags: [f32; 8],
+            // Non-HTTP lexer hits (agent tool calls) take the full path and must still block.
+            syntax_hit: bool,
+            syntax_evidence: String,
             sql_in_prose: bool,
             pf_score: Option<f32>,
             enc: Option<tokenizers::Encoding>,
@@ -2114,6 +2109,8 @@ impl BastionSidecar {
                 target_id,
                 now_ts,
                 syntax_flags,
+                syntax_hit,
+                syntax_evidence,
                 sql_in_prose,
                 pf_score: pf_score_opt,
                 enc: None,
@@ -2340,7 +2337,7 @@ impl BastionSidecar {
                     let p = &pending[pi];
                     let req = &reqs[p.idx];
                     let base_score = p.base_score;
-                    let is_benign_sql_prose = p.sql_in_prose;
+                    let is_benign_sql_prose = p.sql_in_prose && !p.syntax_hit;
                     let is_specific = p.target_id.starts_with("pod:")
                         || p.target_id.starts_with("host:")
                         || p.target_id.starts_with("res:");
@@ -2407,7 +2404,7 @@ impl BastionSidecar {
                             )
                         };
 
-                    let eff_ent_score = if is_specific && event_score >= 0.0 {
+                    let eff_ent_score = if is_specific && (p.syntax_hit || event_score >= 0.0) {
                         actor_ent_score.max(target_ent_score)
                     } else {
                         actor_ent_score
@@ -2427,16 +2424,16 @@ impl BastionSidecar {
                         p.pf_score,
                         thr_off,
                     );
-                    let syntax_evidence = if neural_auto_block {
+                    let syntax_evidence = if !p.syntax_hit && neural_auto_block {
                         format!("neural:high_conf(z={:.2})", base_score)
                     } else {
-                        String::new()
+                        p.syntax_evidence.clone()
                     };
                     let tier = if is_al {
                         "allowlisted"
                     } else if is_benign_sql_prose {
                         "allow"
-                    } else if neural_auto_block {
+                    } else if p.syntax_hit || neural_auto_block {
                         "auto_block"
                     } else if is_cloud_audit_tamper
                         || is_http_auth_bruteforce
@@ -2469,7 +2466,7 @@ impl BastionSidecar {
                             if is_borderline || neural_auto_block {
                                 slot.high_hits = slot.high_hits.saturating_add(1);
                             }
-                            if neural_auto_block || is_borderline || delta_s >= 0.5 {
+                            if p.syntax_hit || neural_auto_block || is_borderline || delta_s >= 0.5 {
                                 slot.evidence.push(EvidenceItem {
                                     ts: p.now_ts,
                                     surface: p.surface.clone(),
@@ -2536,7 +2533,7 @@ impl BastionSidecar {
                             entity_score: eff_ent_score,
                             target_entity_score: target_ent_score,
                             base_score,
-                            syntax_hit: false,
+                            syntax_hit: p.syntax_hit,
                             syntax_evidence,
                             active_stages,
                             latency_ms,
@@ -2588,10 +2585,10 @@ impl BastionSidecar {
         let cur = tenant.threshold_offsets.entry(surface.to_string()).or_insert(0.0);
         if is_false_positive {
             self.feedback_fp.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            *cur = (*cur + 0.15).min(0.75);
+            *cur = (*cur + FEEDBACK_FP_STEP).min(MAX_THRESHOLD_OFFSET);
         } else {
             self.feedback_tp.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            *cur = (*cur - 0.05).max(0.0);
+            *cur = (*cur - FEEDBACK_TP_STEP).max(0.0);
         }
         serde_json::json!({
             "status": "recorded",
@@ -2793,6 +2790,179 @@ impl BastionSidecar {
 fn round3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
 }
+
+static ORT_ENV: std::sync::OnceLock<Arc<ort::environment::Environment>> = std::sync::OnceLock::new();
+static ORT_ENV_INIT: Mutex<()> = Mutex::new(());
+
+/// ONNX Runtime allows one environment per process, so every loaded bundle shares it. The
+/// library chosen by the first load is used for the rest of the process.
+fn shared_ort_env(dylib: Option<PathBuf>) -> Result<Arc<ort::environment::Environment>> {
+    if let Some(env) = ORT_ENV.get() {
+        return Ok(Arc::clone(env));
+    }
+    let _guard = lock_unpoisoned(&ORT_ENV_INIT);
+    if let Some(env) = ORT_ENV.get() {
+        return Ok(Arc::clone(env));
+    }
+    let env = if let Some(p) = dylib {
+        ort::init_from(p)
+            .map_err(|e| anyhow!("ort init_from failed: {}", e))?
+            .with_name("bastion")
+            .build()
+            .map_err(|e| anyhow!("ort env build failed: {}", e))?
+    } else {
+        ort::init()
+            .with_name("bastion")
+            .build()
+            .map_err(|e| anyhow!("ort env build failed: {}", e))?
+    };
+    let env = Arc::new(env);
+    let _ = ORT_ENV.set(Arc::clone(&env));
+    Ok(env)
+}
+
+/// Leading bytes of a state file, followed by a little-endian u32 format version.
+const STATE_MAGIC: &[u8; 14] = b"BASTION-STATE\0";
+const STATE_FORMAT: u32 = 1;
+
+#[derive(Serialize, Deserialize)]
+struct StateSnapshot {
+    saved_at: f64,
+    model_version: String,
+    embed_dim: usize,
+    state_bytes_fp16: usize,
+    tenants: TenantRegistry,
+}
+
+impl BastionSidecar {
+    /// Writes all per-tenant state (entity and target state, allowlists, threshold offsets) to
+    /// `path` atomically (temporary file, fsync, rename). Returns counts for logging.
+    pub fn save_state(&self, path: &Path) -> Result<serde_json::Value> {
+        // Clone under the lock, serialise outside it, so scoring isn't held up by disk I/O.
+        let tenants = lock_unpoisoned(&self.tenants).clone();
+        let (n_tenants, n_entities) = (
+            tenants.map.len(),
+            tenants.map.values().map(|t| t.actors.len()).sum::<usize>(),
+        );
+        let snap = StateSnapshot {
+            saved_at: wall_clock_secs(),
+            model_version: self.manifest.version.clone(),
+            embed_dim: self.manifest.embed_dim,
+            state_bytes_fp16: self.manifest.state_bytes_fp16,
+            tenants,
+        };
+        let mut bytes = Vec::with_capacity(1 << 20);
+        bytes.extend_from_slice(STATE_MAGIC);
+        bytes.extend_from_slice(&STATE_FORMAT.to_le_bytes());
+        bytes.extend_from_slice(&postcard::to_stdvec(&snap).context("serialising state")?);
+        let tmp = path.with_extension("tmp");
+        {
+            use std::io::Write as _;
+            let mut f = fs::File::create(&tmp).with_context(|| format!("creating {:?}", tmp))?;
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+        }
+        fs::rename(&tmp, path).with_context(|| format!("renaming {:?} to {:?}", tmp, path))?;
+        Ok(serde_json::json!({"tenants": n_tenants, "entities": n_entities, "bytes": bytes.len()}))
+    }
+
+    /// Replaces all per-tenant state with the contents of a file written by `save_state`. If the
+    /// file came from a different model (version or state size), behavioural state is dropped
+    /// and only analyst decisions (allowlists, threshold offsets) are kept.
+    pub fn load_state(&self, path: &Path) -> Result<serde_json::Value> {
+        let bytes = fs::read(path).with_context(|| format!("reading {:?}", path))?;
+        let header = STATE_MAGIC.len() + 4;
+        if bytes.len() < header || &bytes[..STATE_MAGIC.len()] != STATE_MAGIC {
+            return Err(anyhow!("{:?} is not a Bastion state file", path));
+        }
+        let format = u32::from_le_bytes(bytes[STATE_MAGIC.len()..header].try_into().expect("4 bytes"));
+        if format != STATE_FORMAT {
+            return Err(anyhow!("unsupported state file format {} (expected {})", format, STATE_FORMAT));
+        }
+        let mut snap: StateSnapshot = postcard::from_bytes(&bytes[header..]).context("decoding state file")?;
+        let same_model = snap.model_version == self.manifest.version
+            && snap.embed_dim == self.manifest.embed_dim
+            && snap.state_bytes_fp16 == self.manifest.state_bytes_fp16;
+        if !same_model {
+            for t in snap.tenants.map.values_mut() {
+                let decisions = (
+                    std::mem::take(&mut t.allowlist_entities),
+                    std::mem::take(&mut t.threshold_offsets),
+                );
+                *t = TenantStore::new();
+                (t.allowlist_entities, t.threshold_offsets) = decisions;
+            }
+        }
+        let n_tenants = snap.tenants.map.len();
+        let n_entities: usize = snap.tenants.map.values().map(|t| t.actors.len()).sum();
+        *lock_unpoisoned(&self.tenants) = snap.tenants;
+        Ok(serde_json::json!({
+            "tenants": n_tenants,
+            "entities": n_entities,
+            "saved_at": snap.saved_at,
+            "behavioural_state_kept": same_model,
+        }))
+    }
+
+    /// Tenants that currently have state.
+    pub fn tenant_ids(&self) -> Vec<String> {
+        lock_unpoisoned(&self.tenants).map.keys().cloned().collect()
+    }
+
+    /// The tenant's live allowlist entries (entity -> expiry, `f64::INFINITY` = never).
+    pub fn allowlist_entries(&self, tenant_id: &str) -> Vec<(String, f64)> {
+        let now = wall_clock_secs();
+        lock_unpoisoned(&self.tenants)
+            .map
+            .get(tenant_id)
+            .map(|t| {
+                t.allowlist_entities
+                    .iter()
+                    .filter(|(_, exp)| **exp > now)
+                    .map(|(k, v)| (k.clone(), *v))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Replaces a tenant's analyst decisions with a shared copy (e.g. from Redis), so every
+    /// replica applies the same allowlist and threshold offsets. Expired entries are skipped and
+    /// the per-tenant cap still applies.
+    pub fn apply_shared_decisions(
+        &self,
+        tenant_id: &str,
+        allowlist: &HashMap<String, f64>,
+        offsets: &HashMap<String, f32>,
+    ) {
+        let now = wall_clock_secs();
+        let mut live: Vec<(&String, &f64)> = allowlist.iter().filter(|(_, exp)| **exp > now).collect();
+        // Keep the longest-lived entries if the shared set is over the cap.
+        live.sort_by(|a, b| b.1.partial_cmp(a.1).unwrap_or(std::cmp::Ordering::Equal));
+        live.truncate(self.allowlist_max_per_tenant);
+        let mut reg = lock_unpoisoned(&self.tenants);
+        let tenant = reg.get_or_create(tenant_id);
+        tenant.allowlist_entities = live.into_iter().map(|(k, v)| (k.clone(), *v)).collect();
+        for (surface, off) in offsets {
+            tenant
+                .threshold_offsets
+                .insert(surface.clone(), off.clamp(0.0, MAX_THRESHOLD_OFFSET));
+        }
+    }
+
+    /// Sets one threshold offset (used when the shared store computed the new value).
+    pub fn set_threshold_offset(&self, tenant_id: &str, surface: &str, offset: f32) {
+        let mut reg = lock_unpoisoned(&self.tenants);
+        reg.get_or_create(tenant_id)
+            .threshold_offsets
+            .insert(surface.to_string(), offset.clamp(0.0, MAX_THRESHOLD_OFFSET));
+    }
+}
+
+/// Feedback can raise a surface's threshold by at most this much.
+pub const MAX_THRESHOLD_OFFSET: f32 = 0.75;
+/// Threshold change per false-positive and per true-positive feedback.
+pub const FEEDBACK_FP_STEP: f32 = 0.15;
+pub const FEEDBACK_TP_STEP: f32 = 0.05;
 
 pub fn percentiles(vals: &[f64]) -> (f64, f64) {
     if vals.is_empty() {
@@ -3459,6 +3629,32 @@ mod tests {
         assert!(t.remove_allowlist("e"));
         assert!(!t.remove_allowlist("e"));
         assert!(!t.is_allowlisted("e", 1.0));
+    }
+
+    #[test]
+    fn tenant_state_round_trips_through_the_state_file_encoding() {
+        let mut reg = TenantRegistry::new();
+        {
+            let t = reg.get_or_create("acme");
+            t.add_allowlist("ci-bot", 0.0, 0.0, 10);
+            t.add_allowlist("temp", 100.0, 60.0, 10);
+            t.threshold_offsets.insert("http_waf".to_string(), 0.3);
+            t.targets.insert("db-1".to_string(), vec![f16::from_f32(0.5); 8]);
+        }
+        let snap = StateSnapshot {
+            saved_at: 1.0,
+            model_version: "3.0.0".to_string(),
+            embed_dim: 256,
+            state_bytes_fp16: 2048,
+            tenants: reg,
+        };
+        let bytes = postcard::to_stdvec(&snap).unwrap();
+        let mut back: StateSnapshot = postcard::from_bytes(&bytes).unwrap();
+        let t = back.tenants.get_or_create("acme");
+        assert!(t.is_allowlisted("ci-bot", 1e12), "never-expiring entries survive (f64::INFINITY)");
+        assert!(t.is_allowlisted("temp", 159.0) && !t.is_allowlisted("temp", 161.0));
+        assert_eq!(t.threshold_offsets.get("http_waf"), Some(&0.3));
+        assert_eq!(t.targets["db-1"][0].to_f32(), 0.5);
     }
 
     #[test]

@@ -193,6 +193,15 @@ class Sidecar:
     def health(self) -> dict[str, Any]:
         return json.loads(self._native.health_json())
 
+    def save_state(self, path: str | os.PathLike[str]) -> dict[str, Any]:
+        """Saves per-tenant state (entity state, allowlists, threshold offsets) atomically."""
+        return json.loads(self._native.save_state_json(str(path)))
+
+    def load_state(self, path: str | os.PathLike[str]) -> dict[str, Any]:
+        """Replaces per-tenant state with a file written by `save_state`. State from a different
+        model keeps only the analyst decisions (allowlists, offsets)."""
+        return json.loads(self._native.load_state_json(str(path)))
+
     def prometheus_metrics(self) -> str:
         return self._native.prometheus_metrics()
 

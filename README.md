@@ -4,7 +4,17 @@
 
 Bastion is a self-hosted streaming security classifier and Envoy authorization sidecar written in Rust. It scores HTTP requests and security telemetry (cloud audit, host, NetFlow, agent tool calls) on CPU through ONNX Runtime, so it needs no GPU or PyTorch install. A neural encoder and per-entity behavioural state are backed by deterministic SQL injection and web-attack lexers, so known exploit syntax is blocked even when the model is unsure.
 
-Bastion is derived from [Alderson](https://github.com/divergentlabsxyz/alderson) by Divergent Labs (Apache-2.0) and runs the Alderson v3 model bundle by default. See [NOTICE](./NOTICE) for attribution and what changed.
+Bastion is derived from [Alderson](https://github.com/divergentlabsxyz/alderson) by Divergent Labs (Apache-2.0) and runs the Alderson v3 model bundle by default. See [NOTICE](./NOTICE) for attribution.
+
+### What Bastion changes
+
+- **One engine.** The Python package is a thin layer over the Rust core (PyO3), so `bastiond`, `bastion serve` and `bastion.Sidecar` make the same decisions. Alderson shipped two engines that disagreed on some inputs.
+- **Locked-down admin API.** Feedback and hook endpoints need a token (or a loopback caller); in Alderson anyone who could reach the port could allowlist themselves. An optional API token also protects scoring and ext_authz.
+- **Safe rollout and softer responses.** `--shadow` observes without blocking. Each tier can allow, tag, throttle (429), challenge (302) or deny, instead of only 403-or-allow.
+- **State that survives restarts and replicas.** `--state-file` keeps entity state and analyst decisions across restarts; `--redis-url` shares allowlists and threshold offsets across replicas.
+- **Bounded feedback allowlists.** Entries expire and are capped per tenant.
+- **Working containers and CI that boots them.** The images load the v3 model (ONNX Runtime 1.32), build on arm64, verify downloads, and CI starts both images and runs the evals against them.
+- **Fixes**, including `/v1/score/batch` dropping exploit-syntax hits in agent tool calls (they were paged, not blocked).
 
 ## Benchmarks
 
@@ -52,7 +62,7 @@ Measured on an Apple M5 Pro CPU running the native Rust `bastiond` binary with t
                               │      ├─ 4. Entity state step (state_step.onnx, 2 KB/entity)
                               │      └─ 5. Tenant calibration, evidence & OCSF/Prometheus
                               ▼
-             200 OK / 403 Block  +  OCSF JSON  +  Webhooks / JSONL  +  /metrics
+  allow / tag / 429 throttle / 302 challenge / 403  +  OCSF JSON  +  Webhooks / JSONL  +  /metrics
 ```
 
 ## Quickstart
@@ -71,7 +81,17 @@ pip install ./python
 bastion-pull --repo divergentlabs/alderson --out ./models/bastion
 ```
 
-### 2. Run the Rust sidecar
+### 2. Run the sidecar
+
+With Docker (the image downloads and checksum-verifies ONNX Runtime):
+
+```bash
+docker build -f deploy/Dockerfile.rust -t bastiond .
+docker run --rm -p 127.0.0.1:8080:8080 -p 127.0.0.1:50051:50051 \
+  -v "$PWD/models/bastion/onnx:/models/onnx:ro" bastiond --shadow
+```
+
+Or build it yourself (Rust 1.88+, plus ONNX Runtime 1.32+ installed or pointed to by `ORT_DYLIB_PATH`):
 
 ```bash
 cargo build --release --manifest-path rust/Cargo.toml -p bastiond
@@ -131,20 +151,35 @@ docker compose -f deploy/docker-compose.yml up --build
 
 ## Operating safely
 
-### Shadow mode
+### 1. Start in shadow mode
 
-Start every deployment with `--shadow` (both runtimes). In shadow mode ext_authz always allows the request. Over gRPC it adds `x-bastion-shadow-would-block: true` to the upstream request when enforcement would have denied it; the HTTP ext_authz response carries `"would_block": true`. Decisions still reach your hooks, and `bastion_shadow_would_block_total` counts the would-be denials. `/healthz` reports `"enforcement": "shadow"` or `"enforce"`.
+Start every deployment with `--shadow`. ext_authz then always lets requests through. Over gRPC it adds `x-bastion-shadow-would-block: true` (and `x-bastion-shadow-action`) to the upstream request when enforcement would have stopped it; the HTTP ext_authz response carries `"would_block": true`. Decisions still reach your hooks, `bastion_shadow_would_block_total` counts the would-be stops, and `/healthz` reports `"enforcement": "shadow"`.
 
-`--shadow` is unrelated to the Python runtime's `--shadow-warmup`, which collects calibration scores before alerting.
+### 2. Choose a response per tier
 
-### Admin endpoints
+Decisions come in tiers: `allow`, `watch`, `verify`, `incident_page`, `auto_block` (and `allowlisted`). Pick what ext_authz does for the three that matter:
+
+| Flag | Default | Choices |
+|---|---|---|
+| `--on-verify` | `allow` | `allow`, `tag`, `throttle`, `challenge`, `deny` |
+| `--on-incident-page` | `allow` | same |
+| `--on-auto-block` | `deny` | same |
+
+- `tag` lets the request through with `x-bastion-action: tag`, so the upstream can step up authentication itself.
+- `throttle` lets the client through `--throttle-per-min` times a minute (default 30), then answers `429` with `Retry-After`.
+- `challenge` answers `302` to `--challenge-url` (for example a CAPTCHA page) with `return_to=<original path>`.
+- `deny` answers `403`.
+
+For example, `--on-incident-page throttle --on-verify tag` slows down clients that look like they are probing without blocking anyone outright. Envoy returns these statuses and headers to the client as they are. `bastion_ext_authz_stopped_total{action=...}` counts stopped requests.
+
+### 3. Protect the endpoints
 
 `/v1/feedback` can allowlist entities and `/v1/hooks/test` fires alerts, so both, along with `/v1/hooks`, are admin endpoints:
 
 - With `BASTION_ADMIN_TOKEN` set (or `--admin-token`), they require `Authorization: Bearer <token>` from every caller.
 - Without a token they only answer loopback callers. Requests through a published Docker port come from the bridge network, so they are refused.
 
-Scoring, ext_authz, `/healthz` and `/metrics` stay open; keep those ports on a private network. `--bind 127.0.0.1` keeps the `bastiond` listeners off the network entirely. Each admin call, allowed or denied, is logged to stderr with the caller's address.
+Each admin call, allowed or denied, is logged to stderr with the caller's address.
 
 ```bash
 export BASTION_ADMIN_TOKEN="$(openssl rand -hex 32)"
@@ -153,11 +188,17 @@ curl -s http://127.0.0.1:8080/v1/feedback \
   -d '{"tenant_id": "acme", "surface": "http_waf", "is_false_positive": true, "entity_id": "203.0.113.10"}'
 ```
 
+Scoring and ext_authz are open unless you set `BASTION_API_TOKEN` (or `--api-token`). Then `/v1/score`, `/v1/score/batch`, `/v1/envoy/ext_authz` and gRPC `Check` need the token in `x-bastion-api-key`; `/v1/score*` also accepts `Authorization: Bearer`. Configure Envoy to send it (`initial_metadata` for gRPC, `headers_to_add` for HTTP; see `deploy/envoy.yaml`). The header is stripped before scoring and never logged. `/healthz` and `/metrics` stay open. `--bind 127.0.0.1` keeps the listeners off the network entirely.
+
+### 4. Keep state across restarts and replicas
+
+- `--state-file /var/lib/bastion/bastion.state` loads per-tenant state at start and saves it every `--state-save-interval-sec` (default 60) and on shutdown, atomically. It holds entity and target behaviour state, feedback allowlists and threshold offsets. A file from a different model keeps only the allowlists and offsets.
+- `--redis-url redis://redis:6379/0` (or `BASTION_REDIS_URL`) shares analyst decisions, feedback allowlists and threshold offsets, across replicas: feedback given to one replica applies on all of them within `--redis-sync-sec` (default 2). Scoring never waits on Redis, and if Redis is down each replica keeps its last copy.
+- Behaviour state stays per replica. Route each client to the same replica, for example with Envoy's `ring_hash` load balancer hashed on the client address, so its history isn't split.
+
 ### Feedback allowlist
 
 False-positive feedback with an `entity_id` allowlists that entity for its tenant. Entries expire after `--allowlist-ttl-sec` (default 7 days; `0` keeps them until removed), and each tenant holds at most `--allowlist-max` entries (default 10,000; `0` turns feedback allowlisting off). True-positive feedback for the same entity removes it. The feedback response reports what happened in its `allowlist` field.
-
-In the Python runtime, feedback can also allowlist a route template (`template_key`). A template entry silences model and behavioral alerts on that route, but a deterministic exploit-syntax match on it is still blocked.
 
 ## Alert hooks
 
@@ -192,49 +233,41 @@ curl -s -X POST http://127.0.0.1:8080/v1/hooks/test \
   -d '{"tenant_id": "acme"}'
 ```
 
-In Python, you can also attach an in-process callback directly to the sidecar:
+## Python
 
-```python
-sidecar.add_hook(lambda dec: print(dec.tier, dec.entity_id, dec.surface))
-```
-
-## Python runtime
-
-If you prefer Python, the included runtime depends only on ONNX Runtime, Tokenizers, NumPy, and SafeTensors. It does not require PyTorch or Transformers.
+The Python package runs the same Rust engine through bindings, so it makes the same decisions as `bastiond`. Scoring releases the GIL. Building from source needs a Rust toolchain; `pip` runs maturin for you.
 
 ```bash
 pip install ./python
-python -m bastion.runtime --bundle ./models/bastion/onnx --host 0.0.0.0 --port 8080 --shadow
+bastion serve --bundle ./models/bastion/onnx --shadow      # the bastiond server; same flags
 ```
-
-The Python server takes the same `--shadow`, `--admin-token` / `BASTION_ADMIN_TOKEN`, `--allowlist-ttl-sec` and `--allowlist-max` options as `bastiond`.
 
 ```python
-from bastion import BastionConfig, BastionSidecar, EventContextMeta
+from bastion import Detectors, Sidecar
 
-sidecar = BastionSidecar(BastionConfig(bundle_dir="./models/bastion/onnx"))
-dec = sidecar.score_event(
-    "op=iam:CreateAccessKey actor=IAMUser/ops status=Success",
-    EventContextMeta(tenant_id="prod", entity_id="IAMUser/ops", surface="cloud_iam"),
-)
+sc = Sidecar("./models/bastion/onnx")
+dec = sc.score("op=iam:CreateAccessKey actor=IAMUser/ops status=Success",
+               tenant_id="prod", entity_id="IAMUser/ops", surface="cloud_iam")
 print(dec.tier, dec.top_evidence)
 
-# Atomic SafeTensors state snapshot save & restore
-sidecar.save_snapshot("state.snapshot.safetensors")
+sc.save_state("bastion.state")                    # same format as bastiond --state-file
+print(Detectors().check("GET /?id=1 OR 1=1-- HTTP/1.1"))   # lexers only, no model
 ```
+
+`bastion.legacy` keeps the original pure-Python engine from Alderson (`pip install "./python[legacy]"`). It still has a few features the Rust core doesn't yet (the shadow-warm-up calibration and route-template allowlists), and will be removed once they are ported.
 
 ## Evals
 
 The `evals/` directory ships reproducible evaluation suites covering SQL-in-text false positives, Envoy UTF-8 safety, exposed-file and query-parameter regressions, visitor behavior, CloudTrail tampering, and SOCBench Detection methodology.
 
-Run the deterministic verifier gates without model weights:
+Run the deterministic lexer gates of the Rust core without model weights:
 
 ```bash
 python evals/sql_in_text.py --mode syntax --strict
 python evals/web_and_envoy.py --mode syntax --strict
 ```
 
-Run the full Python ONNX sidecar against a downloaded bundle:
+Run the full engine through the Python bindings against a downloaded bundle (`--mode legacy-syntax` and `--mode legacy-python` run the old Python engine):
 
 ```bash
 python evals/sql_in_text.py --mode python --bundle ./models/bastion/onnx --strict
@@ -256,13 +289,15 @@ python evals/socbench_eval.py --parquet /path/to/benchmark-v0.parquet --mode heu
 
 ## Containers
 
-The Rust runtime image in `deploy/Dockerfile.rust` packages `bastiond` and ONNX Runtime in roughly 61 MB. Mounting or bundling the ONNX weights adds roughly 41 MB for a combined footprint near 102 MB. The Python ONNX container in `deploy/Dockerfile.onnx` builds to roughly 150 MB with no PyTorch or Transformers.
+`deploy/Dockerfile.rust` builds the `bastiond` image with ONNX Runtime 1.32 (x86-64 or arm64, checksum-verified). `deploy/Dockerfile.python` builds an image whose entrypoint is `bastion serve`, the same server through the Python package. Both run as an unprivileged user and keep `/var/lib/bastion` writable for `--state-file`. Mount the model bundle at `/models/onnx`.
+
+`tests/integration/run.sh <image> <bundle>` runs live checks against an image: shared decisions across two replicas through Redis, state across a restart, the throttle and challenge actions, and the API token.
 
 ## Security
 
 Model bundles ship as ONNX and SafeTensors files with no pickle artifacts. The sidecar verifies SHA-256 checksums on startup. Bearer tokens, JWTs, API keys, SSNs, and payment card numbers are redacted before scoring or alert output. Entity state, calibration tables, and feedback counters stay isolated per tenant.
 
-The admin endpoints require a bearer token or a loopback caller (see [Admin endpoints](#admin-endpoints)). Scoring, ext_authz, health and metrics are unauthenticated, so keep the sidecar HTTP and gRPC ports on a private network. Envoy external authorization runs before your upstream responds, so keep separate rate limits on login routes and size the Envoy `timeout` and worker count for your peak traffic.
+The admin endpoints require a bearer token or a loopback caller, and scoring and ext_authz can require an API token (see [Protect the endpoints](#3-protect-the-endpoints)). Keep the sidecar ports on a private network anyway: `/healthz` and `/metrics` are always open. Envoy external authorization runs before your upstream responds, so keep separate rate limits on login routes and size the Envoy `timeout` and worker count for your peak traffic.
 
 See [SECURITY.md](./SECURITY.md) to report a vulnerability.
 

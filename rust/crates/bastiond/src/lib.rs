@@ -4,6 +4,7 @@
 //! the same server. Derived from Alderson (Divergent Labs, Apache-2.0); see NOTICE.
 
 mod envoy_grpc;
+mod shared;
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -23,14 +24,16 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use clap::Parser;
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 
 use bastion_core::engine::{
     percentiles, resolve_default_ort_dylib, BastionSidecar, ScoreEventRequest, DEFAULT_ALLOWLIST_MAX_PER_TENANT,
     DEFAULT_ALLOWLIST_TTL_SEC,
 };
-use bastion_core::envoy::{build_envoy_raw_http, extract_xff_actor, Enforcement};
+use bastion_core::envoy::{
+    build_envoy_raw_http, extract_xff_actor, token_matches, wall_clock_secs, Action, Enforcement, ResponsePolicy,
+};
 use crate::envoy_grpc::EnvoyAuthzService;
+use crate::shared::SharedDecisions;
 use bastion_core::hooks::{HookConfig, HookDispatcher, HookKind, PayloadFormat};
 
 const MAX_BATCH_EVENTS: usize = 1024;
@@ -42,7 +45,15 @@ struct AppState {
     trust_forwarded_headers: bool,
     enforcement: Enforcement,
     admin_mode: &'static str,
+    /// Data-plane token for /v1/score* and /v1/envoy/ext_authz (header `x-bastion-api-key`).
+    api_token: Option<Arc<str>>,
+    shared: Option<Arc<SharedDecisions>>,
+    state_file: Option<PathBuf>,
 }
+
+/// Header that carries the data-plane API token. Envoy sets it on ext_authz calls
+/// (`headers_to_add` for HTTP, `initial_metadata` for gRPC); it is never scored or logged.
+const API_KEY_HEADER: &str = "x-bastion-api-key";
 
 /// Access rule for the admin endpoints (`/v1/feedback`, `/v1/hooks`, `/v1/hooks/test`), which
 /// can allowlist entities and fire alerts. With a token, callers must send
@@ -75,13 +86,6 @@ fn is_loopback(ip: IpAddr) -> bool {
         IpAddr::V4(v4) => v4.is_loopback(),
         IpAddr::V6(v6) => v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()),
     }
-}
-
-/// Compares secrets by digest so the time taken doesn't reveal how many leading bytes match.
-fn token_matches(expected: &str, provided: &str) -> bool {
-    let a = Sha256::digest(expected.as_bytes());
-    let b = Sha256::digest(provided.as_bytes());
-    a.iter().zip(b.iter()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 fn bearer_token(headers: &HeaderMap) -> Option<&str> {
@@ -126,6 +130,32 @@ async fn admin_guard(State(auth): State<AdminAuth>, req: Request, next: Next) ->
         )
             .into_response()
     }
+}
+
+/// Data-plane guard: with an API token configured, scoring and ext_authz calls must send it in
+/// `x-bastion-api-key` (or, for /v1/score*, as `Authorization: Bearer`).
+async fn api_guard(State(token): State<Option<Arc<str>>>, req: Request, next: Next) -> Response {
+    let Some(expected) = token else {
+        return next.run(req).await;
+    };
+    let from_header = req
+        .headers()
+        .get(API_KEY_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim);
+    let from_bearer = if req.uri().path().starts_with("/v1/score") {
+        bearer_token(req.headers())
+    } else {
+        None
+    };
+    if from_header.or(from_bearer).is_some_and(|t| token_matches(&expected, t)) {
+        return next.run(req).await;
+    }
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(serde_json::json!({"error": "scoring endpoints require x-bastion-api-key"})),
+    )
+        .into_response()
 }
 
 /// Puts `routes` behind the admin guard.
@@ -214,6 +244,42 @@ struct Cli {
     /// Maximum allowlist entries per tenant created by feedback (0 = feedback never allowlists)
     #[arg(long, default_value_t = DEFAULT_ALLOWLIST_MAX_PER_TENANT)]
     allowlist_max: usize,
+    /// ext_authz action for the verify tier: allow, tag, throttle, challenge or deny
+    #[arg(long, default_value = "allow")]
+    on_verify: Action,
+    /// ext_authz action for the incident_page tier
+    #[arg(long, default_value = "allow")]
+    on_incident_page: Action,
+    /// ext_authz action for the auto_block tier
+    #[arg(long, default_value = "deny")]
+    on_auto_block: Action,
+    /// Requests a minute a client may still make while its tier maps to `throttle`
+    #[arg(long, default_value_t = 30)]
+    throttle_per_min: u32,
+    /// Page the `challenge` action redirects to (302, with `return_to=<original path>`)
+    #[arg(long)]
+    challenge_url: Option<String>,
+    /// Token required in `x-bastion-api-key` on /v1/score*, /v1/envoy/ext_authz and gRPC Check.
+    /// Prefer the BASTION_API_TOKEN environment variable. Unset = scoring is unauthenticated.
+    #[arg(long)]
+    api_token: Option<String>,
+    /// Keep per-tenant state across restarts in this file: loaded at start, saved every
+    /// --state-save-interval-sec and on shutdown
+    #[arg(long)]
+    state_file: Option<PathBuf>,
+    /// Seconds between state saves (0 = only on shutdown)
+    #[arg(long, default_value_t = 60)]
+    state_save_interval_sec: u64,
+    /// Share feedback allowlists and threshold offsets across replicas through Redis
+    /// (e.g. redis://redis:6379/0). Prefer the BASTION_REDIS_URL environment variable.
+    #[arg(long)]
+    redis_url: Option<String>,
+    /// Key prefix for shared decisions in Redis
+    #[arg(long, default_value = "bastion")]
+    redis_prefix: String,
+    /// Seconds between refreshes of shared decisions from Redis
+    #[arg(long, default_value_t = 2)]
+    redis_sync_sec: u64,
 }
 
 #[derive(Deserialize)]
@@ -248,7 +314,14 @@ async fn healthz(State(st): State<AppState>) -> Json<serde_json::Value> {
     let mut health = st.sidecar.health_json();
     if let Some(obj) = health.as_object_mut() {
         obj.insert("enforcement".to_string(), serde_json::json!(st.enforcement.mode()));
+        obj.insert("response_policy".to_string(), serde_json::json!(st.enforcement.policy.describe()));
         obj.insert("admin_auth".to_string(), serde_json::json!(st.admin_mode));
+        obj.insert(
+            "api_auth".to_string(),
+            serde_json::json!(if st.api_token.is_some() { "token" } else { "none" }),
+        );
+        obj.insert("shared_decisions".to_string(), serde_json::json!(st.shared.is_some()));
+        obj.insert("state_file".to_string(), serde_json::json!(st.state_file));
     }
     Json(health)
 }
@@ -359,8 +432,10 @@ async fn envoy_http_authz(
     } else {
         "default".to_string()
     };
+    let entity_key = format!("{}|{}", tenant, actor);
     let owned_hdrs: Vec<(String, String)> = headers
         .iter()
+        .filter(|(k, _)| k.as_str() != API_KEY_HEADER)
         .map(|(k, v)| {
             (
                 k.as_str().to_string(),
@@ -390,28 +465,29 @@ async fn envoy_http_authz(
     let sc = Arc::clone(&st.sidecar);
     match tokio::task::spawn_blocking(move || sc.score_event(&req)).await {
         Ok(Ok(dec)) => {
-            let (deny, would_block) = st.enforcement.outcome(&dec.tier);
-            if deny {
-                // Omit internal scores, latency, and rule evidence from external 403 responses.
-                (
-                    StatusCode::FORBIDDEN,
-                    Json(serde_json::json!({
-                        "tier": "auto_block",
-                        "blocked": true,
-                    })),
-                )
-                    .into_response()
-            } else {
-                let mut body = serde_json::json!({
-                    "tier": dec.tier,
-                    "blocked": false,
-                });
-                if would_block {
-                    body["shadow"] = serde_json::json!(true);
-                    body["would_block"] = serde_json::json!(true);
+            let out = st.enforcement.decide(&dec.tier, &entity_key, &uri, wall_clock_secs());
+            let mut resp_headers = HeaderMap::new();
+            for (k, v) in &out.headers {
+                if let (Ok(name), Ok(val)) = (header::HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v)) {
+                    resp_headers.insert(name, val);
                 }
-                (StatusCode::OK, Json(body)).into_response()
             }
+            // Omit internal scores, latency and rule evidence from responses to the client.
+            let mut body = serde_json::json!({
+                "tier": dec.tier,
+                "blocked": out.enforced,
+                "action": out.action.as_str(),
+            });
+            if st.enforcement.shadow && out.would_stop {
+                body["shadow"] = serde_json::json!(true);
+                body["would_block"] = serde_json::json!(true);
+            }
+            let status = if out.enforced {
+                StatusCode::from_u16(out.status).unwrap_or(StatusCode::FORBIDDEN)
+            } else {
+                StatusCode::OK
+            };
+            (status, resp_headers, Json(body)).into_response()
         }
         Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
@@ -448,9 +524,35 @@ async fn feedback(
         req.is_false_positive,
         req.entity_id.as_deref(),
     );
+    let mut res = res;
+    if let Some(shared) = st.shared.clone() {
+        let (tenant, surface, fp, allow) =
+            (req.tenant_id.clone(), req.surface.clone(), req.is_false_positive, res["allowlist"].clone());
+        let published =
+            tokio::task::spawn_blocking(move || shared.publish_feedback(&tenant, &surface, fp, &allow)).await;
+        match published {
+            Ok(Ok(offset)) => {
+                st.sidecar.set_threshold_offset(&req.tenant_id, &req.surface, offset);
+                res["threshold_offset"] = serde_json::json!(offset);
+                res["shared"] = serde_json::json!("published");
+            }
+            Ok(Err(e)) => {
+                eprintln!("bastiond: shared decisions: publishing feedback failed: {e:#}");
+                res["shared"] = serde_json::json!("error");
+            }
+            Err(e) => {
+                eprintln!("bastiond: shared decisions: publishing feedback failed: {e}");
+                res["shared"] = serde_json::json!("error");
+            }
+        }
+    }
     eprintln!(
-        "audit: feedback tenant={} surface={} false_positive={} allowlist={}",
-        req.tenant_id, req.surface, req.is_false_positive, res["allowlist"]
+        "audit: feedback tenant={} surface={} false_positive={} allowlist={} shared={}",
+        req.tenant_id,
+        req.surface,
+        req.is_false_positive,
+        res["allowlist"],
+        res.get("shared").cloned().unwrap_or(serde_json::Value::Null)
     );
     Json(res)
 }
@@ -755,13 +857,55 @@ async fn serve(cli: Cli) -> Result<()> {
             .clone()
             .or_else(|| std::env::var("BASTION_ADMIN_TOKEN").ok()),
     );
-    let enforcement = Enforcement::new(cli.shadow);
+    let policy = ResponsePolicy {
+        verify: cli.on_verify,
+        incident_page: cli.on_incident_page,
+        auto_block: cli.on_auto_block,
+        throttle_per_min: cli.throttle_per_min,
+        challenge_url: cli.challenge_url.clone(),
+    };
+    policy.validate().map_err(|e| anyhow::anyhow!("response policy: {e}"))?;
+    let enforcement = Enforcement::with_policy(cli.shadow, policy);
+    let api_token: Option<Arc<str>> = cli
+        .api_token
+        .clone()
+        .or_else(|| std::env::var("BASTION_API_TOKEN").ok())
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .map(Arc::from);
+
+    if let Some(path) = &cli.state_file {
+        if path.exists() {
+            let rep = sidecar.load_state(path)?;
+            eprintln!("bastiond: loaded state from {}: {}", path.display(), rep);
+        }
+    }
+    let shared = match cli.redis_url.clone().or_else(|| std::env::var("BASTION_REDIS_URL").ok()) {
+        Some(url) if !url.trim().is_empty() => {
+            let shared = SharedDecisions::connect(url.trim(), &cli.redis_prefix)?;
+            if let Err(e) = shared.sync_into(&sidecar) {
+                eprintln!("bastiond: shared decisions: initial Redis sync failed: {e:#}");
+            }
+            shared.spawn_sync_thread(Arc::clone(&sidecar), Duration::from_secs(cli.redis_sync_sec.max(1)));
+            Some(shared)
+        }
+        _ => None,
+    };
+
     let app_state = AppState {
         sidecar: Arc::clone(&sidecar),
         trust_forwarded_headers: cli.trust_forwarded_headers,
         enforcement: enforcement.clone(),
         admin_mode: admin_auth.mode(),
+        api_token: api_token.clone(),
+        shared: shared.clone(),
+        state_file: cli.state_file.clone(),
     };
+    let data_plane = Router::new()
+        .route("/v1/score", post(score_one))
+        .route("/v1/score/batch", post(score_batch))
+        .route("/v1/envoy/ext_authz", post(envoy_http_authz))
+        .route_layer(middleware::from_fn_with_state(api_token.clone(), api_guard));
     let admin = admin_routes(
         Router::new()
             .route("/v1/feedback", post(feedback))
@@ -772,9 +916,7 @@ async fn serve(cli: Cli) -> Result<()> {
     let app = Router::new()
         .route("/healthz", get(healthz))
         .route("/metrics", get(metrics))
-        .route("/v1/score", post(score_one))
-        .route("/v1/score/batch", post(score_batch))
-        .route("/v1/envoy/ext_authz", post(envoy_http_authz))
+        .merge(data_plane)
         .merge(admin)
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
         .with_state(app_state);
@@ -785,10 +927,11 @@ async fn serve(cli: Cli) -> Result<()> {
         Arc::clone(&sidecar),
         cli.trust_forwarded_headers,
         enforcement.clone(),
+        api_token.clone(),
     );
 
     eprintln!(
-        "bastiond ({}, workers={}, threads={}, hooks={}) | HTTP={} | Envoy ext_authz gRPC={} | enforcement={} | admin auth={}",
+        "bastiond ({}, workers={}, threads={}, hooks={}) | HTTP={} | Envoy ext_authz gRPC={} | enforcement={} ({}) | admin auth={} | api auth={} | state file={} | shared decisions={}",
         cli.precision,
         cli.workers,
         cli.threads,
@@ -796,7 +939,11 @@ async fn serve(cli: Cli) -> Result<()> {
         http_addr,
         grpc_addr,
         enforcement.mode(),
+        enforcement.policy.describe(),
         admin_auth.mode(),
+        if api_token.is_some() { "token" } else { "none" },
+        cli.state_file.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "none".to_string()),
+        if shared.is_some() { "redis" } else { "off" },
     );
     if enforcement.shadow {
         eprintln!("bastiond: shadow mode: ext_authz never denies; would-be denials are counted in bastion_shadow_would_block_total");
@@ -811,6 +958,23 @@ async fn serve(cli: Cli) -> Result<()> {
         wait_shutdown_signal().await;
         let _ = shutdown_tx.send(true);
     });
+    if let (Some(path), true) = (cli.state_file.clone(), cli.state_save_interval_sec > 0) {
+        let sc = Arc::clone(&sidecar);
+        let every = Duration::from_secs(cli.state_save_interval_sec);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(every);
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                let (sc, path) = (Arc::clone(&sc), path.clone());
+                match tokio::task::spawn_blocking(move || sc.save_state(&path)).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => eprintln!("bastiond: periodic state save failed: {e:#}"),
+                    Err(e) => eprintln!("bastiond: periodic state save failed: {e}"),
+                }
+            }
+        });
+    }
 
     let http_listener = tokio::net::TcpListener::bind(http_addr).await?;
     let http_fut = axum::serve(
@@ -833,6 +997,12 @@ async fn serve(cli: Cli) -> Result<()> {
         async { grpc_fut.await.map_err(anyhow::Error::from) },
     );
     sidecar.shutdown_hooks(Duration::from_secs(5)).await;
+    if let Some(path) = &cli.state_file {
+        match sidecar.save_state(path) {
+            Ok(rep) => eprintln!("bastiond: saved state to {}: {}", path.display(), rep),
+            Err(e) => eprintln!("bastiond: saving state on shutdown failed: {e:#}"),
+        }
+    }
     serve_res?;
     Ok(())
 }
@@ -862,6 +1032,35 @@ mod tests {
             b = b.extension(ConnectInfo(p.parse::<SocketAddr>().unwrap()));
         }
         app.oneshot(b.body(Body::empty()).unwrap()).await.unwrap()
+    }
+
+    fn data_plane(token: Option<&str>) -> Router {
+        Router::new()
+            .route("/v1/score", post(|| async { "ok" }))
+            .route("/v1/envoy/ext_authz", post(|| async { "ok" }))
+            .route_layer(middleware::from_fn_with_state(token.map(Arc::<str>::from), api_guard))
+    }
+
+    async fn data_call(app: Router, path: &str, hdr: Option<(&str, &str)>) -> StatusCode {
+        let mut b = axum::http::Request::builder().method("POST").uri(path);
+        if let Some((k, v)) = hdr {
+            b = b.header(k, v);
+        }
+        app.oneshot(b.body(Body::empty()).unwrap()).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn scoring_is_open_without_api_token_and_guarded_with_one() {
+        assert_eq!(data_call(data_plane(None), "/v1/score", None).await, StatusCode::OK);
+        let key = Some((API_KEY_HEADER, "k3y"));
+        assert_eq!(data_call(data_plane(Some("k3y")), "/v1/score", None).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(data_call(data_plane(Some("k3y")), "/v1/score", Some((API_KEY_HEADER, "nope"))).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(data_call(data_plane(Some("k3y")), "/v1/score", key).await, StatusCode::OK);
+        assert_eq!(data_call(data_plane(Some("k3y")), "/v1/envoy/ext_authz", key).await, StatusCode::OK);
+        // Bearer works for direct scoring calls but not ext_authz, where Authorization is the client's own header.
+        let bearer = Some(("authorization", "Bearer k3y"));
+        assert_eq!(data_call(data_plane(Some("k3y")), "/v1/score", bearer).await, StatusCode::OK);
+        assert_eq!(data_call(data_plane(Some("k3y")), "/v1/envoy/ext_authz", bearer).await, StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
