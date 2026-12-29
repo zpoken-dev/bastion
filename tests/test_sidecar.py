@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 import types
 import urllib.error
 import urllib.request
@@ -23,7 +24,8 @@ from alderson.hooks import (
     format_payload,
     hmac_sha256_hex,
 )
-from alderson.runtime import AldersonDecision, create_http_server
+from alderson.calibration import AlertTier, EntityRiskAccumulator
+from alderson.runtime import AldersonDecision, _is_loopback_peer, create_http_server
 from alderson.syntax_verifier import is_sql_in_prose_context, verify_http_syntax
 
 
@@ -404,6 +406,38 @@ def test_security_hardening_bypasses_and_hook_ssrf() -> None:
     assert "acme&amp;co" in str(slack["text"])
 
 
+def test_feedback_allowlist_expires_is_capped_and_never_overrides_syntax_blocks() -> None:
+    acc = EntityRiskAccumulator(allowlist_ttl_sec=60.0, allowlist_max=2)
+    sqli = "method=GET path=/search query=q=1' UNION SELECT password FROM users--"
+    benign = "method=GET path=/search query=q=shoes"
+    now = time.time()
+
+    assert acc.register_allowlist(template_key="http:GET:/search:none", now=now)["template"]["action"] == "added"
+    # A template entry silences non-syntax alerts on the route ...
+    assert acc.update("u1", now, benign, 0.5, 1.0).tier == AlertTier.ALLOWLISTED
+    # ... but never a deterministic exploit-syntax hit, from any caller.
+    assert acc.update("u2", now, sqli, 0.5, 1.0, is_syntax_auto_block=True).tier == AlertTier.AUTO_BLOCK
+
+    # An entity entry exempts that entity until it expires.
+    entry = acc.register_allowlist(entity_id="bot", now=now)["entity"]
+    assert entry["action"] == "added" and abs(float(entry["expires_at"]) - (now + 60.0)) < 1e-6
+    assert acc.update("bot", now, sqli, 0.5, 1.0, is_syntax_auto_block=True).tier == AlertTier.ALLOWLISTED
+    acc.al_entities["bot"] = now - 1.0
+    assert acc.update("bot", now, sqli, 0.5, 1.0, is_syntax_auto_block=True).tier == AlertTier.AUTO_BLOCK
+    assert "bot" not in acc.al_entities
+
+    # Two live entity entries fit; a third is refused until one is removed.
+    assert acc.register_allowlist(entity_id="a", now=now)["entity"]["action"] == "added"
+    assert acc.register_allowlist(entity_id="b", now=now)["entity"]["action"] == "added"
+    assert acc.register_allowlist(entity_id="c", now=now)["entity"]["action"] == "rejected_full"
+    assert acc.remove_allowlist(entity_id="a")["entity"]["action"] == "removed"
+    assert acc.remove_allowlist(entity_id="a")["entity"]["action"] == "not_listed"
+    assert acc.register_allowlist(entity_id="c", now=now)["entity"]["action"] == "added"
+    # A cap of zero turns feedback allowlisting off.
+    off = EntityRiskAccumulator(allowlist_max=0)
+    assert off.register_allowlist(entity_id="x")["entity"]["action"] == "rejected_full"
+
+
 class _StubSidecar:
     """Just enough of AldersonSidecar for the HTTP layer; no model needed."""
 
@@ -444,6 +478,41 @@ def _call(url: str, method: str = "GET", body: bytes | None = None, headers: dic
             return r.status, json.loads(r.read() or b"null"), dict(r.headers)
     except urllib.error.HTTPError as e:
         return e.code, json.loads(e.read() or b"null"), dict(e.headers)
+
+
+def test_admin_endpoints_need_token_or_loopback_peer() -> None:
+    for peer in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+        assert _is_loopback_peer(peer), peer
+    for peer in ("172.17.0.1", "10.0.0.7", "::ffff:10.0.0.7", "", "not-an-ip"):
+        assert not _is_loopback_peer(peer), peer
+
+    # No token: loopback callers (like this test) are served.
+    stub = _StubSidecar()
+    srv, base = _serve(stub)
+    try:
+        assert _call(base + "/v1/hooks")[0] == 200
+        assert _call(base + "/v1/feedback", "POST", b"{}")[0] == 200
+        assert _call(base + "/healthz")[1]["admin_auth"] == "loopback_only"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # Token set: every caller, loopback included, must present it.
+    stub = _StubSidecar()
+    srv, base = _serve(stub, admin_token="s3cret")
+    try:
+        code, _, hdrs = _call(base + "/v1/feedback", "POST", b"{}")
+        assert code == 401 and hdrs.get("WWW-Authenticate") == "Bearer"
+        assert _call(base + "/v1/hooks/test", "POST", b"{}", {"Authorization": "Bearer nope"})[0] == 401
+        assert _call(base + "/v1/hooks", headers={"Authorization": "Bearer nope"})[0] == 401
+        assert stub.feedback_calls == 0
+        assert _call(base + "/v1/feedback", "POST", b"{}", {"Authorization": "Bearer s3cret"})[0] == 200
+        assert stub.feedback_calls == 1
+        # Health and scoring stay open.
+        assert _call(base + "/healthz")[1]["admin_auth"] == "token"
+    finally:
+        srv.shutdown()
+        srv.server_close()
 
 
 def test_shadow_mode_never_denies_ext_authz_and_counts_would_blocks() -> None:

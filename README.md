@@ -129,9 +129,9 @@ docker compose -f deploy/docker-compose.yml up --build
 | `/v1/score/batch` | POST HTTP/JSON | Score a batch while preserving per-entity order |
 | `/v1/envoy/ext_authz` | POST HTTP | Envoy HTTP external authorization (200 or 403) |
 | `envoy.service.auth.v3.Authorization/Check` | gRPC :50051 | Native Envoy v3 external authorization over HTTP/2 |
-| `/v1/feedback` | POST HTTP/JSON | Record analyst false-positive or true-positive feedback |
-| `/v1/hooks` | GET HTTP/JSON | List configured hooks (secrets redacted) and delivery counts |
-| `/v1/hooks/test` | POST HTTP/JSON | Send a synthetic test alert through configured hooks |
+| `/v1/feedback` | POST HTTP/JSON | Admin. Record analyst false-positive or true-positive feedback |
+| `/v1/hooks` | GET HTTP/JSON | Admin. List configured hooks (secrets redacted) and delivery counts |
+| `/v1/hooks/test` | POST HTTP/JSON | Admin. Send a synthetic test alert through configured hooks |
 | `/healthz` | GET HTTP/JSON | Health status, active entities, state memory, and latency |
 | `/metrics` | GET Prometheus | Decision counters, hook delivery stats, latency, and feedback |
 
@@ -142,6 +142,28 @@ docker compose -f deploy/docker-compose.yml up --build
 Start every deployment with `--shadow` (both runtimes). In shadow mode ext_authz always allows the request. Over gRPC it adds `x-alderson-shadow-would-block: true` to the upstream request when enforcement would have denied it; the HTTP ext_authz response carries `"would_block": true`. Decisions still reach your hooks, and `alderson_shadow_would_block_total` counts the would-be denials. `/healthz` reports `"enforcement": "shadow"` or `"enforce"`.
 
 `--shadow` is unrelated to the Python runtime's `--shadow-warmup`, which collects calibration scores before alerting.
+
+### Admin endpoints
+
+`/v1/feedback` can allowlist entities and `/v1/hooks/test` fires alerts, so both, along with `/v1/hooks`, are admin endpoints:
+
+- With `ALDERSON_ADMIN_TOKEN` set (or `--admin-token`), they require `Authorization: Bearer <token>` from every caller.
+- Without a token they only answer loopback callers. Requests through a published Docker port come from the bridge network, so they are refused.
+
+Scoring, ext_authz, `/healthz` and `/metrics` stay open; keep those ports on a private network. `--bind 127.0.0.1` keeps the `aldersond` listeners off the network entirely. Each admin call, allowed or denied, is logged to stderr with the caller's address.
+
+```bash
+export ALDERSON_ADMIN_TOKEN="$(openssl rand -hex 32)"
+curl -s http://127.0.0.1:8080/v1/feedback \
+  -H "Authorization: Bearer $ALDERSON_ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"tenant_id": "acme", "surface": "http_waf", "is_false_positive": true, "entity_id": "203.0.113.10"}'
+```
+
+### Feedback allowlist
+
+False-positive feedback with an `entity_id` allowlists that entity for its tenant. Entries expire after `--allowlist-ttl-sec` (default 7 days; `0` keeps them until removed), and each tenant holds at most `--allowlist-max` entries (default 10,000; `0` turns feedback allowlisting off). True-positive feedback for the same entity removes it. The feedback response reports what happened in its `allowlist` field.
+
+In the Python runtime, feedback can also allowlist a route template (`template_key`). A template entry silences model and behavioral alerts on that route, but a deterministic exploit-syntax match on it is still blocked.
 
 ## Alert hooks
 
@@ -191,7 +213,7 @@ pip install ./python
 python -m alderson.runtime --bundle ./models/alderson/onnx --host 0.0.0.0 --port 8080 --shadow
 ```
 
-The Python server takes the same `--shadow` option as `aldersond`.
+The Python server takes the same `--shadow`, `--admin-token` / `ALDERSON_ADMIN_TOKEN`, `--allowlist-ttl-sec` and `--allowlist-max` options as `aldersond`.
 
 ```python
 from alderson import AldersonConfig, AldersonSidecar, EventContextMeta
@@ -246,7 +268,7 @@ The Rust runtime image in `deploy/Dockerfile.rust` packages `aldersond` and ONNX
 
 Model bundles ship as ONNX and SafeTensors files with no pickle artifacts. The sidecar verifies SHA-256 checksums on startup. Bearer tokens, JWTs, API keys, SSNs, and payment card numbers are redacted before scoring or alert output. Entity state, calibration tables, and feedback counters stay isolated per tenant.
 
-Keep the sidecar HTTP and gRPC ports on a private network because `aldersond` does not implement built-in endpoint authentication. Envoy external authorization runs before your upstream responds, so keep separate rate limits on login routes and size the Envoy `timeout` and worker count for your peak traffic.
+The admin endpoints require a bearer token or a loopback caller (see [Admin endpoints](#admin-endpoints)). Scoring, ext_authz, health and metrics are unauthenticated, so keep the sidecar HTTP and gRPC ports on a private network. Envoy external authorization runs before your upstream responds, so keep separate rate limits on login routes and size the Envoy `timeout` and worker count for your peak traffic.
 
 See [SECURITY.md](./SECURITY.md) to report a vulnerability.
 

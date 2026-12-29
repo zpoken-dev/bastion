@@ -46,6 +46,7 @@ dependencies = [
  "tokenizers",
  "tokio",
  "tonic",
+ "tower 0.5.3",
  "tower-service",
 ]
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from enum import Enum
@@ -340,21 +341,64 @@ class EntityRiskAccumulator:
         min_distinct_templates_for_page: int = 2,
         allowlisted_entities: Sequence[str] = (),
         allowlisted_templates: Sequence[str] = (),
+        allowlist_ttl_sec: float = 7 * 86_400.0,
+        allowlist_max: int = 10_000,
     ) -> None:
         self.alpha_block = float(alpha_block)
         self.alpha_entity = float(alpha_entity)
         self.half_life_sec = max(60.0, float(half_life_sec))
         self.max_entities = max(100, int(max_entities))
         self.min_distinct_templates_for_page = max(1, int(min_distinct_templates_for_page))
-        self.al_entities: set[str] = set(allowlisted_entities)
-        self.al_templates: set[str] = set(allowlisted_templates)
+        # Allowlisted key -> expiry in wall-clock seconds. Configured entries never expire (inf);
+        # entries from analyst feedback last `allowlist_ttl_sec` (<= 0 means until removed).
+        self.al_entities: dict[str, float] = {str(e): math.inf for e in allowlisted_entities}
+        self.al_templates: dict[str, float] = {str(t): math.inf for t in allowlisted_templates}
+        self.allowlist_ttl_sec = float(allowlist_ttl_sec)
+        self.allowlist_max = max(0, int(allowlist_max))
         self._states: OrderedDict[str, _EntityRiskState] = OrderedDict()
 
-    def register_allowlist(self, entity_id: str | None = None, template_key: str | None = None) -> None:
-        if entity_id:
-            self.al_entities.add(entity_id)
-        if template_key:
-            self.al_templates.add(template_key)
+    @staticmethod
+    def _is_live(table: dict[str, float], key: str, now: float) -> bool:
+        exp = table.get(key)
+        if exp is None:
+            return False
+        if exp > now:
+            return True
+        del table[key]
+        return False
+
+    def register_allowlist(
+        self,
+        entity_id: str | None = None,
+        template_key: str | None = None,
+        now: float | None = None,
+    ) -> dict[str, dict[str, object]]:
+        """Add or refresh feedback allowlist entries. A table already holding `allowlist_max`
+        live entries refuses new keys, so `allowlist_max == 0` turns feedback allowlisting off."""
+        now = time.time() if now is None else float(now)
+        exp = now + self.allowlist_ttl_sec if self.allowlist_ttl_sec > 0 else math.inf
+        out: dict[str, dict[str, object]] = {}
+        for kind, key, table in (("entity", entity_id, self.al_entities), ("template", template_key, self.al_templates)):
+            if not key:
+                continue
+            if key not in table and len(table) >= self.allowlist_max:
+                for k in [k for k, e in table.items() if e <= now]:
+                    del table[k]
+                if len(table) >= self.allowlist_max:
+                    out[kind] = {"key": key, "action": "rejected_full", "max_entries": self.allowlist_max}
+                    continue
+            table[key] = exp
+            out[kind] = {"key": key, "action": "added", "expires_at": None if math.isinf(exp) else exp}
+        return out
+
+    def remove_allowlist(
+        self, entity_id: str | None = None, template_key: str | None = None
+    ) -> dict[str, dict[str, object]]:
+        out: dict[str, dict[str, object]] = {}
+        for kind, key, table in (("entity", entity_id, self.al_entities), ("template", template_key, self.al_templates)):
+            if key:
+                out[kind] = {"key": key, "action": "removed" if table.pop(key, None) is not None else "not_listed"}
+        return out
 
     def _get_state(self, entity_id: str, ts: float) -> _EntityRiskState:
         st = self._states.get(entity_id)
@@ -377,7 +421,11 @@ class EntityRiskAccumulator:
         is_syntax_auto_block: bool = False,
     ) -> EntityRiskDecision:
         tmpl = extract_log_template(canonical_text)
-        if entity_id in self.al_entities or tmpl in self.al_templates:
+        now = time.time()
+        # A template entry silences model and behavioural alerts on a route, but never a
+        # deterministic exploit-syntax hit: one entry must not open the route to injection.
+        template_al = not is_syntax_auto_block and self._is_live(self.al_templates, tmpl, now)
+        if template_al or self._is_live(self.al_entities, entity_id, now):
             return EntityRiskDecision(
                 entity_id=entity_id,
                 tier=AlertTier.ALLOWLISTED,

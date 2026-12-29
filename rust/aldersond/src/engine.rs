@@ -34,6 +34,19 @@ pub const NUM_STAGES: usize = 8;
 const MAX_TENANTS: usize = 1_024;
 const MAX_TARGETS_PER_TENANT: usize = 50_000;
 const MAX_TRANSITIONS_PER_TENANT: usize = 100_000;
+/// Default lifetime of an allowlist entry created through `/v1/feedback` (7 days).
+pub const DEFAULT_ALLOWLIST_TTL_SEC: f64 = 7.0 * 86_400.0;
+/// Default per-tenant cap on allowlist entries created through `/v1/feedback`.
+pub const DEFAULT_ALLOWLIST_MAX_PER_TENANT: usize = 10_000;
+
+/// Seconds since the Unix epoch from the wall clock. Allowlist expiry uses this rather than
+/// event timestamps, which callers supply and may replay.
+fn wall_clock_secs() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
 
 fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -705,10 +718,42 @@ struct TenantStore {
     op_transitions: HashMap<String, u32>,
     transition_order: VecDeque<String>,
     threshold_offsets: HashMap<String, f32>,
-    allowlist_entities: HashSet<String>,
+    /// Allowlisted entity -> expiry in wall-clock seconds (`f64::INFINITY` never expires).
+    allowlist_entities: HashMap<String, f64>,
 }
 
 impl TenantStore {
+    /// Whether `entity_id` is allowlisted at `now`. Drops the entry if it has expired.
+    fn is_allowlisted(&mut self, entity_id: &str, now: f64) -> bool {
+        match self.allowlist_entities.get(entity_id) {
+            Some(&expires_at) if expires_at > now => true,
+            Some(_) => {
+                self.allowlist_entities.remove(entity_id);
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Adds or refreshes an allowlist entry and returns its expiry (`f64::INFINITY` when
+    /// `ttl_sec <= 0`). Returns `None` if the tenant already holds `max_entries` live entries,
+    /// so `max_entries == 0` turns feedback allowlisting off.
+    fn add_allowlist(&mut self, entity_id: &str, now: f64, ttl_sec: f64, max_entries: usize) -> Option<f64> {
+        let expires_at = if ttl_sec > 0.0 { now + ttl_sec } else { f64::INFINITY };
+        if !self.allowlist_entities.contains_key(entity_id) && self.allowlist_entities.len() >= max_entries {
+            self.allowlist_entities.retain(|_, exp| *exp > now);
+            if self.allowlist_entities.len() >= max_entries {
+                return None;
+            }
+        }
+        self.allowlist_entities.insert(entity_id.to_string(), expires_at);
+        Some(expires_at)
+    }
+
+    fn remove_allowlist(&mut self, entity_id: &str) -> bool {
+        self.allowlist_entities.remove(entity_id).is_some()
+    }
+
     fn new() -> Self {
         Self {
             actors: HashMap::new(),
@@ -720,7 +765,7 @@ impl TenantStore {
             op_transitions: HashMap::new(),
             transition_order: VecDeque::new(),
             threshold_offsets: HashMap::new(),
-            allowlist_entities: HashSet::new(),
+            allowlist_entities: HashMap::new(),
         }
     }
 
@@ -896,6 +941,10 @@ pub struct AldersonSidecar {
     next_worker: std::sync::atomic::AtomicUsize,
     tenants: Mutex<TenantRegistry>,
     max_entities: usize,
+    /// Lifetime of allowlist entries created through feedback; `<= 0` keeps them until removed.
+    pub allowlist_ttl_sec: f64,
+    /// Per-tenant cap on allowlist entries created through feedback; `0` turns them off.
+    pub allowlist_max_per_tenant: usize,
     pub total_events: std::sync::atomic::AtomicU64,
     pub fastpath_skips: std::sync::atomic::AtomicU64,
     pub auto_blocks: std::sync::atomic::AtomicU64,
@@ -1051,6 +1100,8 @@ impl AldersonSidecar {
             next_worker: std::sync::atomic::AtomicUsize::new(0),
             tenants: Mutex::new(TenantRegistry::new()),
             max_entities: 100_000,
+            allowlist_ttl_sec: DEFAULT_ALLOWLIST_TTL_SEC,
+            allowlist_max_per_tenant: DEFAULT_ALLOWLIST_MAX_PER_TENANT,
             total_events: std::sync::atomic::AtomicU64::new(0),
             fastpath_skips: std::sync::atomic::AtomicU64::new(0),
             auto_blocks: std::sync::atomic::AtomicU64::new(0),
@@ -1297,7 +1348,7 @@ impl AldersonSidecar {
         let (is_al, top_evidence) = {
             let mut reg = lock_unpoisoned(&self.tenants);
             let tenant = reg.get_or_create(&req.tenant_id);
-            let is_al = tenant.allowlist_entities.contains(&req.entity_id);
+            let is_al = tenant.is_allowlisted(&req.entity_id, wall_clock_secs());
             if is_al {
                 (true, Vec::new())
             } else {
@@ -1361,7 +1412,7 @@ impl AldersonSidecar {
         now_ts: f64,
     ) -> PreparedContext {
         let state_elems = self.manifest.num_heads * self.manifest.head_state_dim;
-        let is_al = tenant.allowlist_entities.contains(&req.entity_id);
+        let is_al = tenant.is_allowlisted(&req.entity_id, wall_clock_secs());
         let thr_off = *tenant.threshold_offsets.get(surface).unwrap_or(&0.0);
 
         let slot = tenant.touch_actor(&req.entity_id, state_elems, now_ts, self.max_entities);
@@ -2134,7 +2185,7 @@ impl AldersonSidecar {
                     let p = &pending[pi];
                     let req = &reqs[p.idx];
                     let tenant = reg.get_or_create(&req.tenant_id);
-                    let is_al = tenant.allowlist_entities.contains(&req.entity_id);
+                    let is_al = tenant.is_allowlisted(&req.entity_id, wall_clock_secs());
                     let thr_off = *tenant.threshold_offsets.get(&p.surface).unwrap_or(&0.0);
                     let is_denied = self.detectors.denied_re.is_match(&p.canon)
                         || matches!(req.http_status, Some(401) | Some(403));
@@ -2452,15 +2503,34 @@ impl AldersonSidecar {
         is_false_positive: bool,
         entity_id: Option<&str>,
     ) -> serde_json::Value {
+        let now = wall_clock_secs();
         let mut reg = lock_unpoisoned(&self.tenants);
         let tenant = reg.get_or_create(tenant_id);
+        // A false positive on an entity allowlists it for `allowlist_ttl_sec`; a true positive
+        // on an entity takes it off the allowlist again.
+        let allowlist = match (entity_id, is_false_positive) {
+            (Some(eid), true) => match tenant.add_allowlist(eid, now, self.allowlist_ttl_sec, self.allowlist_max_per_tenant) {
+                Some(exp) => serde_json::json!({
+                    "entity_id": eid,
+                    "action": "added",
+                    "expires_at": if exp.is_finite() { serde_json::json!(exp) } else { serde_json::Value::Null },
+                }),
+                None => serde_json::json!({
+                    "entity_id": eid,
+                    "action": "rejected_full",
+                    "max_entries": self.allowlist_max_per_tenant,
+                }),
+            },
+            (Some(eid), false) => serde_json::json!({
+                "entity_id": eid,
+                "action": if tenant.remove_allowlist(eid) { "removed" } else { "not_listed" },
+            }),
+            (None, _) => serde_json::Value::Null,
+        };
         let cur = tenant.threshold_offsets.entry(surface.to_string()).or_insert(0.0);
         if is_false_positive {
             self.feedback_fp.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             *cur = (*cur + 0.15).min(0.75);
-            if let Some(eid) = entity_id {
-                tenant.allowlist_entities.insert(eid.to_string());
-            }
         } else {
             self.feedback_tp.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             *cur = (*cur - 0.05).max(0.0);
@@ -2471,15 +2541,17 @@ impl AldersonSidecar {
             "surface": surface,
             "is_false_positive": is_false_positive,
             "threshold_offset": *cur,
+            "allowlist": allowlist,
         })
     }
 
     pub fn health_json(&self) -> serde_json::Value {
-        let (active_tenants, active_entities, active_targets) = {
+        let (active_tenants, active_entities, active_targets, allowlisted_entities) = {
             let reg = lock_unpoisoned(&self.tenants);
             let active_entities: usize = reg.map.values().map(|t| t.actors.len()).sum();
             let active_targets: usize = reg.map.values().map(|t| t.targets.len()).sum();
-            (reg.map.len(), active_entities, active_targets)
+            let allowlisted: usize = reg.map.values().map(|t| t.allowlist_entities.len()).sum();
+            (reg.map.len(), active_entities, active_targets, allowlisted)
         };
         let ram_kb = ((active_entities + active_targets) * self.manifest.state_bytes_fp16) as f64 / 1024.0;
         let lats: Vec<f64> = lock_unpoisoned(&self.latencies_ms).iter().copied().collect();
@@ -2499,6 +2571,7 @@ impl AldersonSidecar {
             "active_tenants": active_tenants,
             "active_entities": active_entities,
             "active_targets": active_targets,
+            "allowlisted_entities": allowlisted_entities,
             "entity_state_ram_kb": (ram_kb * 10.0).round() / 10.0,
             "total_events_scored": self.total_events.load(std::sync::atomic::Ordering::Relaxed),
             "auto_blocks": self.auto_blocks.load(std::sync::atomic::Ordering::Relaxed),
@@ -3286,6 +3359,49 @@ fn canonicalize_json_value(root: &serde_json::Value) -> Option<String> {
 mod tests {
     use super::*;
     use crate::sql_guard::head_tail_utf8;
+
+    #[test]
+    fn allowlist_entries_expire_after_ttl() {
+        let mut t = TenantStore::new();
+        let exp = t.add_allowlist("198.51.100.7", 1_000.0, 60.0, 10).expect("added");
+        assert_eq!(exp, 1_060.0);
+        assert!(t.is_allowlisted("198.51.100.7", 1_059.0));
+        assert!(!t.is_allowlisted("198.51.100.7", 1_060.0));
+        // The expired entry is dropped on lookup.
+        assert!(t.allowlist_entities.is_empty());
+    }
+
+    #[test]
+    fn allowlist_ttl_zero_never_expires() {
+        let mut t = TenantStore::new();
+        assert_eq!(t.add_allowlist("ops-bot", 0.0, 0.0, 10), Some(f64::INFINITY));
+        assert!(t.is_allowlisted("ops-bot", 1e12));
+    }
+
+    #[test]
+    fn allowlist_cap_rejects_new_entries_but_reclaims_expired_ones() {
+        let mut t = TenantStore::new();
+        assert!(t.add_allowlist("a", 0.0, 10.0, 2).is_some());
+        assert!(t.add_allowlist("b", 0.0, 100.0, 2).is_some());
+        // Full: a third entity is refused, but refreshing an existing one still works.
+        assert_eq!(t.add_allowlist("c", 5.0, 100.0, 2), None);
+        assert!(t.add_allowlist("b", 5.0, 100.0, 2).is_some());
+        // Once "a" has expired its slot is reclaimed.
+        assert!(t.add_allowlist("c", 20.0, 100.0, 2).is_some());
+        assert!(!t.is_allowlisted("a", 20.0));
+        assert!(t.is_allowlisted("c", 20.0));
+        // A cap of zero turns feedback allowlisting off.
+        assert_eq!(TenantStore::new().add_allowlist("x", 0.0, 10.0, 0), None);
+    }
+
+    #[test]
+    fn allowlist_remove_reports_whether_entity_was_listed() {
+        let mut t = TenantStore::new();
+        t.add_allowlist("e", 0.0, 0.0, 10);
+        assert!(t.remove_allowlist("e"));
+        assert!(!t.remove_allowlist("e"));
+        assert!(!t.is_allowlisted("e", 1.0));
+    }
 
     #[test]
     fn utf8_truncation_never_panics_on_multibyte_boundaries() {

@@ -99,6 +99,16 @@ jobs:
         run: |
           python evals/sql_in_text.py --mode http --url http://127.0.0.1:8080 --strict
           python evals/web_and_envoy.py --mode http --url http://127.0.0.1:8080 --strict
+      - name: Admin endpoints refuse unauthenticated remote callers
+        run: |
+          # Requests through the published port arrive from the Docker bridge, not loopback.
+          for path in /v1/feedback /v1/hooks/test; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:8080$path" \
+              -H 'Content-Type: application/json' -d '{"entity_id":"198.51.100.7","is_false_positive":true}')
+            echo "$path -> $code"; test "$code" = 403
+          done
+          code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/v1/hooks)
+          echo "/v1/hooks -> $code"; test "$code" = 403
       - name: Shadow mode lets a would-be block through and counts it
         run: |
           sqli="/search?q=1'+UNION+SELECT+password+FROM+users--"

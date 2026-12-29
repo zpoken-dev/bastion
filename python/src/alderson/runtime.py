@@ -5,12 +5,15 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import hmac
+import ipaddress
 import json
 import math
 import os
 import re
 import signal
 import struct
+import sys
 import threading
 import time
 import zlib
@@ -85,6 +88,8 @@ class AldersonConfig:
     direct_page_margin: float = 0.85
     shadow_warmup_events: int = 0
     allowlisted_entities: list[str] = field(default_factory=list)
+    allowlist_ttl_sec: float = 7 * 86_400.0  # lifetime of feedback allowlist entries; <= 0 = until removed
+    allowlist_max_per_tenant: int = 10_000  # cap on feedback allowlist entries; 0 = feedback never allowlists
     entity_page_threshold: float | None = None
     inline_threshold: float | None = None
     inline_neural_block_threshold: float | None = None
@@ -741,6 +746,8 @@ class AldersonSidecar:
                 alpha_entity=self.cfg.alpha_entity,
                 min_distinct_templates_for_page=self.cfg.min_distinct_templates_for_page,
                 allowlisted_entities=self.cfg.allowlisted_entities,
+                allowlist_ttl_sec=self.cfg.allowlist_ttl_sec,
+                allowlist_max=self.cfg.allowlist_max_per_tenant,
             ),
         )
 
@@ -1293,18 +1300,20 @@ class AldersonSidecar:
                 self.feedback_fp_total += 1
                 if self.cfg.enable_feedback_controller:
                     t_ctx.controller.observe(stratum, is_false_positive_alert=True, is_syntax_hit=False)
-                if entity_id or template_key:
-                    t_ctx.entity_risk.register_allowlist(entity_id=entity_id, template_key=template_key)
+                allowlist = t_ctx.entity_risk.register_allowlist(entity_id=entity_id, template_key=template_key)
             else:
                 self.feedback_tp_total += 1
                 if self.cfg.enable_feedback_controller:
                     t_ctx.controller.observe(stratum, is_false_positive_alert=False, is_syntax_hit=True)
+                # A true positive on an allowlisted entity or template takes it off the allowlist.
+                allowlist = t_ctx.entity_risk.remove_allowlist(entity_id=entity_id, template_key=template_key)
             return {
                 "status": "recorded",
                 "tenant_id": t_ctx.tenant_id,
                 "stratum": stratum,
                 "is_false_positive": bool(is_false_positive),
                 "threshold_offset": round(t_ctx.controller.get_offset(stratum), 4),
+                "allowlist": allowlist or None,
             }
 
     def save_snapshot(self, path: str | Path) -> dict[str, object]:
@@ -1367,6 +1376,13 @@ class AldersonSidecar:
                         },
                         "allowlist_entities": sorted(tc.entity_risk.al_entities),
                         "allowlist_templates": sorted(tc.entity_risk.al_templates),
+                        # Expiry per entry (None = never). Older snapshots without this load as permanent.
+                        "allowlist_entity_expiry": {
+                            k: (None if math.isinf(v) else v) for k, v in tc.entity_risk.al_entities.items()
+                        },
+                        "allowlist_template_expiry": {
+                            k: (None if math.isinf(v) else v) for k, v in tc.entity_risk.al_templates.items()
+                        },
                         "risk_states": {
                             eid: [s.risk_score, s.last_ts, s.n_events, dict(s.seen_templates)]
                             for eid, s in tc.entity_risk._states.items()
@@ -1445,10 +1461,22 @@ class AldersonSidecar:
                     if tm.get("controller"):
                         tc.controller.load_state(tm["controller"])
 
-                    tc.entity_risk.al_entities = set(self.cfg.allowlisted_entities) | {
-                        str(x) for x in tm.get("allowlist_entities", [])
-                    }
-                    tc.entity_risk.al_templates = {str(x) for x in tm.get("allowlist_templates", [])}
+                    def _expiries(keys: Any, expiry: Any) -> dict[str, float]:
+                        exp_map = expiry if isinstance(expiry, dict) else {}
+                        out: dict[str, float] = {}
+                        for k in keys or []:
+                            e = exp_map.get(k)
+                            out[str(k)] = math.inf if e is None else float(e)
+                        return out
+
+                    tc.entity_risk.al_entities = _expiries(
+                        tm.get("allowlist_entities", []), tm.get("allowlist_entity_expiry")
+                    )
+                    for eid in self.cfg.allowlisted_entities:
+                        tc.entity_risk.al_entities[str(eid)] = math.inf
+                    tc.entity_risk.al_templates = _expiries(
+                        tm.get("allowlist_templates", []), tm.get("allowlist_template_expiry")
+                    )
                     tc.entity_risk._states.clear()
                     for eid, tup in tm.get("risk_states", {}).items():
                         rs, l_ts, n_ev, tmpls = tup
@@ -1537,6 +1565,17 @@ def _parse_event_dict(obj: dict[str, Any]) -> tuple[str, EventContextMeta]:
 
 _MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024
 _MAX_BATCH_EVENTS = 1024
+_ADMIN_POST_PATHS = frozenset({"/v1/feedback", "/v1/hooks/test"})
+
+
+def _is_loopback_peer(host: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(host.split("%", 1)[0])
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_loopback
 _ENVOY_SKIP_HEADERS = frozenset(
     {
         "accept",
@@ -1604,12 +1643,17 @@ def create_http_server(
     port: int = 8080,
     *,
     trust_forwarded_headers: bool = False,
+    admin_token: str | None = None,
     shadow: bool = False,
 ) -> ThreadingHTTPServer:
     """Zero-PyTorch HTTP sidecar supporting /v1/score, /v1/score/batch, /v1/envoy/ext_authz, /v1/feedback, /metrics, /healthz.
 
-    With `shadow=True`, ext_authz never denies; would-be denials are counted in /metrics.
+    The admin endpoints (/v1/feedback, /v1/hooks, /v1/hooks/test) require `Authorization: Bearer
+    <admin_token>` when a token is set, and answer loopback peers only when it is not. With
+    `shadow=True`, ext_authz never denies; would-be denials are counted in /metrics.
     """
+    token = (admin_token or "").strip() or None
+    admin_mode = "token" if token else "loopback_only"
     counters_lock = threading.Lock()
     counters = {"shadow_would_block": 0}
 
@@ -1617,20 +1661,57 @@ def create_http_server(
         def log_message(self, format: str, *args: object) -> None:
             return
 
-        def _send_json(self, code: int, payload: object) -> None:
+        def _send_json(self, code: int, payload: object, headers: dict[str, str] | None = None) -> None:
             body = json.dumps(payload).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
+            for k, v in (headers or {}).items():
+                self.send_header(k, v)
             self.end_headers()
             self.wfile.write(body)
+
+        def _admin_denied(self) -> bool:
+            """Replies 401/403 and returns True when the caller may not use an admin endpoint."""
+            peer = self.client_address[0] if self.client_address else ""
+            if token:
+                scheme, _, given = (self.headers.get("Authorization") or "").strip().partition(" ")
+                allowed = scheme.lower() == "bearer" and hmac.compare_digest(
+                    given.strip().encode("utf-8"), token.encode("utf-8")
+                )
+            else:
+                allowed = _is_loopback_peer(peer)
+            print(
+                f"audit: {'allowed' if allowed else 'denied'} {self.command} {self.path} "
+                f"from {peer} (admin auth: {admin_mode})",
+                file=sys.stderr,
+                flush=True,
+            )
+            if allowed:
+                return False
+            if token:
+                self._send_json(
+                    401, {"error": "admin endpoint requires a valid bearer token"}, {"WWW-Authenticate": "Bearer"}
+                )
+            else:
+                self._send_json(
+                    403,
+                    {
+                        "error": "admin endpoints answer loopback peers only; set ALDERSON_ADMIN_TOKEN "
+                        "(or --admin-token) to use them remotely"
+                    },
+                )
+            return True
 
         def do_GET(self) -> None:
             if self.path == "/healthz":
                 health = dict(sidecar.health())
                 health["enforcement"] = "shadow" if shadow else "enforce"
+                health["admin_auth"] = admin_mode
                 self._send_json(200, health)
             elif self.path == "/v1/hooks":
+                if self._admin_denied():
+                    return
                 self._send_json(200, sidecar.hooks_status())
             elif self.path == "/metrics":
                 with counters_lock:
@@ -1669,6 +1750,8 @@ def create_http_server(
                 self._send_json(413, {"error": f"request body exceeds {_MAX_HTTP_BODY_BYTES} byte limit"})
                 return
             raw_body = self.rfile.read(n_bytes) if n_bytes > 0 else b""
+            if self.path in _ADMIN_POST_PATHS and self._admin_denied():
+                return
 
             if self.path.startswith("/v1/envoy/ext_authz"):
                 method = (self.headers.get("X-Original-Method") or "POST").strip() or "POST"
@@ -1733,6 +1816,12 @@ def create_http_server(
                     entity_id=str(obj["entity_id"]) if obj.get("entity_id") else None,
                     template_key=str(obj["template_key"]) if obj.get("template_key") else None,
                 )
+                print(
+                    f"audit: feedback tenant={res.get('tenant_id')} stratum={stratum_key} "
+                    f"false_positive={res.get('is_false_positive')} allowlist={json.dumps(res.get('allowlist'))}",
+                    file=sys.stderr,
+                    flush=True,
+                )
                 self._send_json(200, res)
             elif self.path == "/v1/hooks/test":
                 res = sidecar.emit_test_hook(
@@ -1767,12 +1856,31 @@ def main() -> None:
         help="Trust leftmost X-Forwarded-For hop and X-Tenant-Id / X-Actor-Id from upstream proxy",
     )
     parser.add_argument(
+        "--admin-token",
+        default=None,
+        help="Bearer token for /v1/feedback, /v1/hooks and /v1/hooks/test (prefer the ALDERSON_ADMIN_TOKEN "
+        "environment variable). Without a token those endpoints answer loopback peers only.",
+    )
+    parser.add_argument(
         "--shadow",
         action="store_true",
         help="Observe-only rollout: score and alert as usual, but never deny in ext_authz "
         "(not to be confused with --shadow-warmup, which is calibration warm-up)",
     )
+    parser.add_argument(
+        "--allowlist-ttl-sec",
+        type=float,
+        default=7 * 86_400.0,
+        help="Seconds a feedback allowlist entry lasts (0 = until removed)",
+    )
+    parser.add_argument(
+        "--allowlist-max",
+        type=int,
+        default=10_000,
+        help="Maximum feedback allowlist entries per tenant (0 = feedback never allowlists)",
+    )
     args = parser.parse_args()
+    admin_token = (args.admin_token or os.environ.get("ALDERSON_ADMIN_TOKEN") or "").strip() or None
 
     cli_tiers = tuple(t.strip() for t in args.webhook_tiers.split(",") if t.strip())
     cli_hooks: list[HookConfig] = []
@@ -1805,6 +1913,8 @@ def main() -> None:
             precision=args.precision,
             intra_op_threads=args.threads,
             shadow_warmup_events=args.shadow_warmup,
+            allowlist_ttl_sec=args.allowlist_ttl_sec,
+            allowlist_max_per_tenant=args.allowlist_max,
             hooks=cli_hooks,
             hooks_config_path=args.hooks_config,
         )
@@ -1814,6 +1924,7 @@ def main() -> None:
         host=args.host,
         port=args.port,
         trust_forwarded_headers=args.trust_forwarded_headers,
+        admin_token=admin_token,
         shadow=args.shadow,
     )
 
@@ -1828,7 +1939,8 @@ def main() -> None:
 
     print(
         f"Alderson ONNX Sidecar ({args.precision}, hooks={sc.hooks.summary_counts()['configured']}) "
-        f"listening on http://{args.host}:{args.port} | enforcement={'shadow' if args.shadow else 'enforce'}"
+        f"listening on http://{args.host}:{args.port} | enforcement={'shadow' if args.shadow else 'enforce'} "
+        f"| admin auth={'token' if admin_token else 'loopback_only'}"
     )
     try:
         srv.serve_forever()

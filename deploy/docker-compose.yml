@@ -3,11 +3,16 @@ services:
     build:
       context: ..
       dockerfile: deploy/Dockerfile.rust
+    environment:
+      # Set ALDERSON_ADMIN_TOKEN (shell or .env) to use /v1/feedback and /v1/hooks* from the host.
+      # Without it those endpoints only answer callers inside the container.
+      - ALDERSON_ADMIN_TOKEN=${ALDERSON_ADMIN_TOKEN:-}
     volumes:
       - ../models/alderson:/models:ro
     ports:
-      - "8080:8080"
-      - "50051:50051"
+      # Host-only: Envoy reaches the sidecar over the compose network.
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:50051:50051"
 
   upstream:
     image: hashicorp/http-echo:1.0

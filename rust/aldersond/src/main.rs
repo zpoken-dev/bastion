@@ -9,23 +9,28 @@ mod waf_lexers;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use clap::Parser;
 use mimalloc::MiMalloc;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
-use crate::engine::{percentiles, resolve_default_ort_dylib, AldersonSidecar, ScoreEventRequest};
+use crate::engine::{
+    percentiles, resolve_default_ort_dylib, AldersonSidecar, ScoreEventRequest, DEFAULT_ALLOWLIST_MAX_PER_TENANT,
+    DEFAULT_ALLOWLIST_TTL_SEC,
+};
 use crate::envoy_grpc::{build_envoy_raw_http, extract_xff_actor, Enforcement, EnvoyAuthzService};
 use crate::hooks::{HookConfig, HookDispatcher, HookKind, PayloadFormat};
 
@@ -37,6 +42,96 @@ struct AppState {
     sidecar: Arc<AldersonSidecar>,
     trust_forwarded_headers: bool,
     enforcement: Enforcement,
+    admin_mode: &'static str,
+}
+
+/// Access rule for the admin endpoints (`/v1/feedback`, `/v1/hooks`, `/v1/hooks/test`), which
+/// can allowlist entities and fire alerts. With a token, callers must send
+/// `Authorization: Bearer <token>`; without one, only loopback peers are served.
+#[derive(Clone)]
+struct AdminAuth {
+    token: Option<Arc<str>>,
+}
+
+impl AdminAuth {
+    fn new(token: Option<String>) -> Self {
+        let token = token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .map(Arc::from);
+        Self { token }
+    }
+
+    fn mode(&self) -> &'static str {
+        if self.token.is_some() {
+            "token"
+        } else {
+            "loopback_only"
+        }
+    }
+}
+
+fn is_loopback(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()),
+    }
+}
+
+/// Compares secrets by digest so the time taken doesn't reveal how many leading bytes match.
+fn token_matches(expected: &str, provided: &str) -> bool {
+    let a = Sha256::digest(expected.as_bytes());
+    let b = Sha256::digest(provided.as_bytes());
+    a.iter().zip(b.iter()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
+    let (scheme, token) = value.split_once(' ')?;
+    scheme.eq_ignore_ascii_case("bearer").then(|| token.trim())
+}
+
+async fn admin_guard(State(auth): State<AdminAuth>, req: Request, next: Next) -> Response {
+    let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
+    let allowed = match &auth.token {
+        Some(expected) => bearer_token(req.headers()).is_some_and(|t| token_matches(expected, t)),
+        None => peer.is_some_and(|p| is_loopback(p.ip())),
+    };
+    let peer_str = peer.map(|p| p.to_string()).unwrap_or_else(|| "unknown".to_string());
+    eprintln!(
+        "audit: {} {} {} from {} (admin auth: {})",
+        if allowed { "allowed" } else { "denied" },
+        req.method(),
+        req.uri().path(),
+        peer_str,
+        auth.mode()
+    );
+    if allowed {
+        return next.run(req).await;
+    }
+    if auth.token.is_some() {
+        let mut resp = (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": "admin endpoint requires a valid bearer token"})),
+        )
+            .into_response();
+        resp.headers_mut()
+            .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        resp
+    } else {
+        (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "admin endpoints answer loopback peers only; set ALDERSON_ADMIN_TOKEN (or --admin-token) to use them remotely"
+            })),
+        )
+            .into_response()
+    }
+}
+
+/// Puts `routes` behind the admin guard.
+fn admin_routes<S: Clone + Send + Sync + 'static>(routes: Router<S>, auth: AdminAuth) -> Router<S> {
+    routes.route_layer(middleware::from_fn_with_state(auth, admin_guard))
 }
 
 #[global_allocator]
@@ -105,10 +200,24 @@ struct Cli {
     /// Trust X-Forwarded-For leftmost hop and X-Tenant-Id / X-Actor-Id from upstream proxy
     #[arg(long, default_value_t = false)]
     trust_forwarded_headers: bool,
+    /// Address the HTTP and gRPC listeners bind to
+    #[arg(long, default_value = "0.0.0.0")]
+    bind: IpAddr,
+    /// Bearer token for /v1/feedback, /v1/hooks and /v1/hooks/test. Prefer the
+    /// ALDERSON_ADMIN_TOKEN environment variable, which keeps it out of the process list.
+    /// Without a token those endpoints answer loopback peers only.
+    #[arg(long)]
+    admin_token: Option<String>,
     /// Observe-only rollout: score and alert as usual, but never deny in ext_authz.
     /// Would-be denials are counted in alderson_shadow_would_block_total.
     #[arg(long, default_value_t = false)]
     shadow: bool,
+    /// Seconds an allowlist entry created by false-positive feedback lasts (0 = until removed)
+    #[arg(long, default_value_t = DEFAULT_ALLOWLIST_TTL_SEC)]
+    allowlist_ttl_sec: f64,
+    /// Maximum allowlist entries per tenant created by feedback (0 = feedback never allowlists)
+    #[arg(long, default_value_t = DEFAULT_ALLOWLIST_MAX_PER_TENANT)]
+    allowlist_max: usize,
 }
 
 #[derive(Deserialize)]
@@ -143,6 +252,7 @@ async fn healthz(State(st): State<AppState>) -> Json<serde_json::Value> {
     let mut health = st.sidecar.health_json();
     if let Some(obj) = health.as_object_mut() {
         obj.insert("enforcement".to_string(), serde_json::json!(st.enforcement.mode()));
+        obj.insert("admin_auth".to_string(), serde_json::json!(st.admin_mode));
     }
     Json(health)
 }
@@ -336,12 +446,17 @@ async fn feedback(
     State(st): State<AppState>,
     Json(req): Json<FeedbackRequest>,
 ) -> Json<serde_json::Value> {
-    Json(st.sidecar.record_feedback(
+    let res = st.sidecar.record_feedback(
         &req.tenant_id,
         &req.surface,
         req.is_false_positive,
         req.entity_id.as_deref(),
-    ))
+    );
+    eprintln!(
+        "audit: feedback tenant={} surface={} false_positive={} allowlist={}",
+        req.tenant_id, req.surface, req.is_false_positive, res["allowlist"]
+    );
+    Json(res)
 }
 
 fn reconstruct_raw_http_via_envoy(raw: &str) -> String {
@@ -452,14 +567,17 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let default_dylib = resolve_default_ort_dylib();
 
-    let sidecar = Arc::new(AldersonSidecar::load(
+    let mut loaded = AldersonSidecar::load(
         &cli.bundle,
         &cli.precision,
         cli.threads,
         cli.workers,
         !cli.skip_sha256,
         default_dylib.as_deref(),
-    )?);
+    )?;
+    loaded.allowlist_ttl_sec = cli.allowlist_ttl_sec;
+    loaded.allowlist_max_per_tenant = cli.allowlist_max;
+    let sidecar = Arc::new(loaded);
 
     if cli.bench {
         let rep = sidecar.run_native_benchmark(cli.bench_iters)?;
@@ -624,26 +742,37 @@ async fn main() -> Result<()> {
         sidecar.attach_hooks(dispatcher);
     }
 
+    let admin_auth = AdminAuth::new(
+        cli.admin_token
+            .clone()
+            .or_else(|| std::env::var("ALDERSON_ADMIN_TOKEN").ok()),
+    );
     let enforcement = Enforcement::new(cli.shadow);
     let app_state = AppState {
         sidecar: Arc::clone(&sidecar),
         trust_forwarded_headers: cli.trust_forwarded_headers,
         enforcement: enforcement.clone(),
+        admin_mode: admin_auth.mode(),
     };
+    let admin = admin_routes(
+        Router::new()
+            .route("/v1/feedback", post(feedback))
+            .route("/v1/hooks", get(hooks_status))
+            .route("/v1/hooks/test", post(hooks_test)),
+        admin_auth.clone(),
+    );
     let app = Router::new()
         .route("/healthz", get(healthz))
         .route("/metrics", get(metrics))
         .route("/v1/score", post(score_one))
         .route("/v1/score/batch", post(score_batch))
         .route("/v1/envoy/ext_authz", post(envoy_http_authz))
-        .route("/v1/feedback", post(feedback))
-        .route("/v1/hooks", get(hooks_status))
-        .route("/v1/hooks/test", post(hooks_test))
+        .merge(admin)
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
         .with_state(app_state);
 
-    let http_addr = SocketAddr::from(([0, 0, 0, 0], cli.http_port));
-    let grpc_addr = SocketAddr::from(([0, 0, 0, 0], cli.grpc_port));
+    let http_addr = SocketAddr::new(cli.bind, cli.http_port);
+    let grpc_addr = SocketAddr::new(cli.bind, cli.grpc_port);
     let grpc_svc = EnvoyAuthzService::with_options(
         Arc::clone(&sidecar),
         cli.trust_forwarded_headers,
@@ -651,7 +780,7 @@ async fn main() -> Result<()> {
     );
 
     eprintln!(
-        "aldersond ({}, workers={}, threads={}, hooks={}) | HTTP={} | Envoy ext_authz gRPC={} | enforcement={}",
+        "aldersond ({}, workers={}, threads={}, hooks={}) | HTTP={} | Envoy ext_authz gRPC={} | enforcement={} | admin auth={}",
         cli.precision,
         cli.workers,
         cli.threads,
@@ -659,9 +788,13 @@ async fn main() -> Result<()> {
         http_addr,
         grpc_addr,
         enforcement.mode(),
+        admin_auth.mode(),
     );
     if enforcement.shadow {
         eprintln!("aldersond: shadow mode: ext_authz never denies; would-be denials are counted in alderson_shadow_would_block_total");
+    }
+    if admin_auth.token.is_none() && !is_loopback(cli.bind) {
+        eprintln!("aldersond: no admin token set: /v1/feedback and /v1/hooks* answer loopback peers only");
     }
 
     let (shutdown_tx, mut shutdown_rx_http) = tokio::sync::watch::channel(false);
@@ -672,7 +805,11 @@ async fn main() -> Result<()> {
     });
 
     let http_listener = tokio::net::TcpListener::bind(http_addr).await?;
-    let http_fut = axum::serve(http_listener, app).with_graceful_shutdown(async move {
+    let http_fut = axum::serve(
+        http_listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
         let _ = shutdown_rx_http.changed().await;
     });
     let grpc_fut = tonic::transport::Server::builder()
@@ -690,4 +827,83 @@ async fn main() -> Result<()> {
     sidecar.shutdown_hooks(Duration::from_secs(5)).await;
     serve_res?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use tower::ServiceExt;
+
+    fn guarded(token: Option<&str>) -> Router {
+        admin_routes(
+            Router::new()
+                .route("/v1/feedback", post(|| async { "ok" }))
+                .route("/v1/hooks", get(|| async { "ok" })),
+            AdminAuth::new(token.map(str::to_string)),
+        )
+    }
+
+    async fn call(app: Router, path: &str, peer: Option<&str>, auth: Option<&str>) -> Response {
+        let method = if path == "/v1/hooks" { "GET" } else { "POST" };
+        let mut b = axum::http::Request::builder().method(method).uri(path);
+        if let Some(a) = auth {
+            b = b.header(header::AUTHORIZATION, a);
+        }
+        if let Some(p) = peer {
+            b = b.extension(ConnectInfo(p.parse::<SocketAddr>().unwrap()));
+        }
+        app.oneshot(b.body(Body::empty()).unwrap()).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn admin_without_token_serves_loopback_only() {
+        for peer in ["127.0.0.1:5000", "[::1]:5000", "[::ffff:127.0.0.1]:5000"] {
+            let r = call(guarded(None), "/v1/feedback", Some(peer), None).await;
+            assert_eq!(r.status(), StatusCode::OK, "peer {peer}");
+        }
+        for peer in ["172.17.0.1:5000", "10.0.0.7:5000", "[::ffff:10.0.0.7]:5000"] {
+            let r = call(guarded(None), "/v1/feedback", Some(peer), None).await;
+            assert_eq!(r.status(), StatusCode::FORBIDDEN, "peer {peer}");
+        }
+        // Without peer information the guard fails closed.
+        let r = call(guarded(None), "/v1/hooks", None, None).await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn admin_with_token_requires_matching_bearer() {
+        let remote = Some("203.0.113.9:4000");
+        let r = call(guarded(Some("s3cret")), "/v1/feedback", remote, None).await;
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(r.headers().get(header::WWW_AUTHENTICATE).unwrap(), "Bearer");
+        let r = call(guarded(Some("s3cret")), "/v1/feedback", remote, Some("Bearer wrong")).await;
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        // A token is required even from loopback once one is configured.
+        let r = call(guarded(Some("s3cret")), "/v1/hooks", Some("127.0.0.1:1"), None).await;
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        let r = call(guarded(Some("s3cret")), "/v1/feedback", remote, Some("bearer s3cret")).await;
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn blank_token_counts_as_unset() {
+        assert_eq!(AdminAuth::new(Some("   ".to_string())).mode(), "loopback_only");
+        assert_eq!(AdminAuth::new(None).mode(), "loopback_only");
+        assert_eq!(AdminAuth::new(Some("t".to_string())).mode(), "token");
+    }
+
+    #[test]
+    fn bearer_parsing_and_token_comparison() {
+        let mut h = HeaderMap::new();
+        assert_eq!(bearer_token(&h), None);
+        h.insert(header::AUTHORIZATION, HeaderValue::from_static("Basic abc"));
+        assert_eq!(bearer_token(&h), None);
+        h.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer  abc "));
+        assert_eq!(bearer_token(&h), Some("abc"));
+        assert!(token_matches("abc", "abc"));
+        assert!(!token_matches("abc", "abd"));
+        assert!(!token_matches("abc", "abcd"));
+        assert!(!token_matches("abc", ""));
+    }
 }
