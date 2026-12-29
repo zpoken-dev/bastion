@@ -60,3 +60,55 @@ jobs:
         run: python evals/sql_in_text.py --mode syntax --strict
       - name: Run web, Envoy UTF-8, and dotfile regression eval
         run: python evals/web_and_envoy.py --mode syntax --strict
+
+  deploy-config:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate docker-compose.yml
+        run: docker compose -f deploy/docker-compose.yml config --quiet
+
+  container-smoke:
+    # Boots each image with the published model bundle, so a runtime the model can't load
+    # (such as an ONNX IR version newer than the pinned ONNX Runtime) fails here, not for users.
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [rust, onnx]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Download model bundle
+        run: |
+          python -m pip install --upgrade huggingface-hub
+          hf download divergentlabs/alderson --include "onnx/*" --local-dir models/alderson
+      - name: Build image
+        run: docker build -f deploy/Dockerfile.${{ matrix.image }} -t alderson-smoke .
+      - name: Start (enforce) and shadow containers
+        run: |
+          docker run -d --name smoke -p 8080:8080 -v "$PWD/models/alderson/onnx:/models/onnx:ro" alderson-smoke
+          docker run -d --name smoke-shadow -p 8081:8080 -v "$PWD/models/alderson/onnx:/models/onnx:ro" alderson-smoke --shadow
+          for port in 8080 8081; do
+            for i in $(seq 1 90); do curl -fsS "http://127.0.0.1:$port/healthz" >/dev/null && break; sleep 1; done
+            curl -fsS "http://127.0.0.1:$port/healthz"
+          done
+      - name: Regression evals over HTTP
+        run: |
+          python evals/sql_in_text.py --mode http --url http://127.0.0.1:8080 --strict
+          python evals/web_and_envoy.py --mode http --url http://127.0.0.1:8080 --strict
+      - name: Shadow mode lets a would-be block through and counts it
+        run: |
+          sqli="/search?q=1'+UNION+SELECT+password+FROM+users--"
+          curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:8080/v1/envoy/ext_authz \
+            -H "X-Original-Method: GET" -H "X-Original-Uri: $sqli" | grep -qx 403
+          curl -s -X POST http://127.0.0.1:8081/v1/envoy/ext_authz -H "X-Original-Method: GET" -H "X-Original-Uri: $sqli" \
+            | python -c 'import json,sys; d=json.load(sys.stdin); assert d["blocked"] is False and d["would_block"] is True, d'
+          curl -s http://127.0.0.1:8081/metrics | grep -x 'alderson_shadow_would_block_total 1'
+      - name: Container logs
+        if: failure()
+        run: |
+          docker logs smoke || true
+          docker logs smoke-shadow || true
