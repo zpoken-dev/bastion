@@ -8,17 +8,31 @@ RUN cargo build --release
 
 FROM debian:bookworm-slim AS runtime
 
-ARG ORT_VERSION=1.23.2
-ARG ORT_SHA256_X64=1fa4dcaef22f6f7d5cd81b28c2800414350c10116f5fdd46a2160082551c5f9b
+# 1.32.0 is the oldest ONNX Runtime that loads the v3 encoder (ONNX IR 14).
+ARG ORT_VERSION=1.32.0
+# Official SHA-256 digests of the onnxruntime Linux tarballs for ORT_DIGEST_VERSION, taken from the
+# GitHub release asset metadata. Update these three lines together.
+ARG ORT_DIGEST_VERSION=1.32.0
+ARG ORT_SHA256_X64=bb169b7e374731730d2ae406fb39de7be4b315f413a9132efe896261c31bb503
+ARG ORT_SHA256_AARCH64=81a46251dd90da4122f4b9ceb4433f836fbc79ee1eddffca7c09033af81a1939
+# When overriding ORT_VERSION, pass the tarball digest for the build architecture here.
 ARG ORT_SHA256=""
-ARG TARGETARCH=amd64
 
+# The library must match the architecture `aldersond` was compiled for, so read it from this
+# stage rather than from TARGETARCH, which the classic builder leaves unset.
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
-    && ARCH=$( [ "$TARGETARCH" = "arm64" ] && echo "aarch64" || echo "x64" ) \
-    && EXPECTED_SHA="${ORT_SHA256}" \
-    && if [ -z "$EXPECTED_SHA" ] && [ "$ARCH" = "x64" ] && [ "$ORT_VERSION" = "1.23.2" ]; then EXPECTED_SHA="${ORT_SHA256_X64}"; fi \
+    && case "$(uname -m)" in \
+         aarch64|arm64) ARCH=aarch64; KNOWN_SHA="${ORT_SHA256_AARCH64}" ;; \
+         x86_64|amd64)  ARCH=x64;     KNOWN_SHA="${ORT_SHA256_X64}" ;; \
+         *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;; \
+       esac \
+    && if [ "$ORT_VERSION" != "$ORT_DIGEST_VERSION" ]; then KNOWN_SHA=""; fi \
+    && EXPECTED_SHA="${ORT_SHA256:-$KNOWN_SHA}" \
+    && if [ -z "$EXPECTED_SHA" ]; then \
+         echo "no SHA-256 known for onnxruntime ${ORT_VERSION} on ${ARCH}; pass --build-arg ORT_SHA256=<digest>" >&2; exit 1; \
+       fi \
     && curl -fsSL "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/onnxruntime-linux-${ARCH}-${ORT_VERSION}.tgz" -o /tmp/ort.tgz \
-    && if [ -n "$EXPECTED_SHA" ]; then echo "${EXPECTED_SHA}  /tmp/ort.tgz" | sha256sum -c -; fi \
+    && echo "${EXPECTED_SHA}  /tmp/ort.tgz" | sha256sum -c - \
     && tar -xzf /tmp/ort.tgz -C /tmp \
     && cp -a /tmp/onnxruntime-linux-${ARCH}-${ORT_VERSION}/lib/libonnxruntime.so* /usr/local/lib/ \
     && ldconfig \

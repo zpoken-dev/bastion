@@ -11,8 +11,7 @@ services:
 
   upstream:
     image: hashicorp/http-echo:1.0
-    args:
-      - "-text=upstream_ok"
+    command: ["-text=upstream_ok"]
 
   envoy:
     image: envoyproxy/envoy:v1.31-latest
