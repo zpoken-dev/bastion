@@ -1,17 +1,22 @@
-[package]
-name = "bastiond"
+[workspace]
+resolver = "2"
+members = ["crates/bastion-core", "crates/bastiond"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.88"
-description = "Bastion native Rust ONNX Runtime + Envoy ext_authz gRPC/HTTP streaming security sidecar"
+license = "Apache-2.0"
+repository = "https://github.com/zpoken-dev/bastion"
 
-[dependencies]
+[workspace.dependencies]
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["load-dynamic", "std"] }
 tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
 axum = "0.8"
 tonic = { version = "0.12", default-features = false, features = ["transport", "prost", "codegen"] }
 tower-service = "0.3"
+tower = { version = "0.5", features = ["util"] }
 prost = "0.13"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -24,9 +29,6 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 http = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
-
-[dev-dependencies]
-tower = { version = "0.5", features = ["util"] }
 
 [profile.release]
 opt-level = 3

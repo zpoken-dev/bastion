@@ -1,0 +1,24 @@
+[package]
+name = "bastion-core"
+description = "Bastion scoring engine: ONNX encoder, per-entity state, deterministic web-attack lexers, alert hooks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ort.workspace = true
+tokenizers.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+half.workspace = true
+regex.workspace = true
+sha2.workspace = true
+hex.workspace = true
+anyhow.workspace = true
+reqwest.workspace = true
+
+[dev-dependencies]
+axum.workspace = true

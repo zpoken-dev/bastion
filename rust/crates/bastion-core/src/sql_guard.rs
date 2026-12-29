@@ -80,6 +80,12 @@ pub struct SqlGuard {
     raw_http_start_re: Regex,
 }
 
+impl Default for SqlGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SqlGuard {
     pub fn new() -> Self {
         Self {

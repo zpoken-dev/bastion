@@ -1531,6 +1531,12 @@ pub struct WafLexers {
     sqli_referer_search: Regex,
 }
 
+impl Default for WafLexers {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl WafLexers {
     pub fn new() -> Self {
         Self {

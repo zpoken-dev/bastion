@@ -74,9 +74,9 @@ bastion-pull --repo divergentlabs/alderson --out ./models/bastion
 ### 2. Run the Rust sidecar
 
 ```bash
-cargo build --release --manifest-path rust/bastiond/Cargo.toml
+cargo build --release --manifest-path rust/Cargo.toml -p bastiond
 
-./rust/bastiond/target/release/bastiond \
+./rust/target/release/bastiond \
   --bundle ./models/bastion/onnx \
   --precision default \
   --threads 4 \
@@ -168,7 +168,7 @@ Webhook payloads can be formatted as OCSF Detection Findings, raw decisions, Sla
 Start the Rust or Python sidecar with a webhook or JSONL sink from the command line:
 
 ```bash
-./rust/bastiond/target/release/bastiond \
+./rust/target/release/bastiond \
   --bundle ./models/bastion/onnx \
   --webhook-url https://hooks.slack.com/services/T000/B000/XXXX \
   --webhook-format slack \
@@ -179,7 +179,7 @@ Start the Rust or Python sidecar with a webhook or JSONL sink from the command l
 For multiple sinks with custom headers, environment variable substitution, and per-tenant or per-surface filters, pass a JSON config file modeled on `deploy/hooks.example.json`:
 
 ```bash
-./rust/bastiond/target/release/bastiond \
+./rust/target/release/bastiond \
   --bundle ./models/bastion/onnx \
   --hooks-config ./deploy/hooks.example.json
 ```

@@ -244,24 +244,37 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
-name = "bastiond"
+name = "bastion-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum 0.8.9",
- "clap",
  "half",
  "hex",
- "http",
- "mimalloc",
  "ort",
- "prost",
  "regex",
  "reqwest",
  "serde",
  "serde_json",
  "sha2",
  "tokenizers",
+ "tokio",
+]
+
+[[package]]
+name = "bastiond"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum 0.8.9",
+ "bastion-core",
+ "clap",
+ "http",
+ "mimalloc",
+ "prost",
+ "serde",
+ "serde_json",
+ "sha2",
  "tokio",
  "tonic",
  "tower 0.5.3",

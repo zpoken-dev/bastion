@@ -1,0 +1,26 @@
+[package]
+name = "bastiond"
+description = "Bastion daemon: HTTP scoring API and Envoy ext_authz (gRPC and HTTP) security sidecar"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+bastion-core = { path = "../bastion-core" }
+tokio.workspace = true
+axum.workspace = true
+tonic.workspace = true
+tower-service.workspace = true
+prost.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+mimalloc.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+http.workspace = true
+
+[dev-dependencies]
+tower.workspace = true

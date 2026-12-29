@@ -13,8 +13,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - name: Check & Build bastiond
-        working-directory: rust/bastiond
+      - name: Check & Build the Rust workspace
+        working-directory: rust
         run: |
           cargo clippy --all-targets -- -D warnings
           cargo test

@@ -1,10 +1,6 @@
 //! Bastion Native Rust Sidecar (`bastiond`: ONNX Runtime + Envoy ext_authz gRPC + HTTP/OCSF/Prometheus).
 
-mod engine;
 mod envoy_grpc;
-mod hooks;
-mod sql_guard;
-mod waf_lexers;
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -27,12 +23,13 @@ use mimalloc::MiMalloc;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::engine::{
+use bastion_core::engine::{
     percentiles, resolve_default_ort_dylib, BastionSidecar, ScoreEventRequest, DEFAULT_ALLOWLIST_MAX_PER_TENANT,
     DEFAULT_ALLOWLIST_TTL_SEC,
 };
-use crate::envoy_grpc::{build_envoy_raw_http, extract_xff_actor, Enforcement, EnvoyAuthzService};
-use crate::hooks::{HookConfig, HookDispatcher, HookKind, PayloadFormat};
+use bastion_core::envoy::{build_envoy_raw_http, extract_xff_actor, Enforcement};
+use crate::envoy_grpc::EnvoyAuthzService;
+use bastion_core::hooks::{HookConfig, HookDispatcher, HookKind, PayloadFormat};
 
 const MAX_BATCH_EVENTS: usize = 1024;
 const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
@@ -614,14 +611,14 @@ async fn main() -> Result<()> {
         let fp_before = sidecar
             .fastpath_skips
             .load(std::sync::atomic::Ordering::Relaxed);
-        let results: Vec<(String, crate::engine::ScoreDecision)> = if n_workers > 1 && n_items > 1 {
+        let results: Vec<(String, bastion_core::engine::ScoreDecision)> = if n_workers > 1 && n_items > 1 {
             let chunk_sz = n_items.div_ceil(n_workers);
-            let mut all_out: Vec<(String, crate::engine::ScoreDecision)> = Vec::with_capacity(n_items);
+            let mut all_out: Vec<(String, bastion_core::engine::ScoreDecision)> = Vec::with_capacity(n_items);
             std::thread::scope(|s| -> Result<()> {
                 let mut handles = Vec::new();
                 for chunk in items.chunks(chunk_sz) {
                     let sc = Arc::clone(&sidecar);
-                    handles.push(s.spawn(move || -> Result<Vec<(String, crate::engine::ScoreDecision)>> {
+                    handles.push(s.spawn(move || -> Result<Vec<(String, bastion_core::engine::ScoreDecision)>> {
                         let reqs: Vec<ScoreEventRequest> = chunk.iter().map(|(_, r)| r.clone()).collect();
                         let decs = sc.score_events_batch(&reqs)?;
                         Ok(chunk
