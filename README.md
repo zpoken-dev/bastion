@@ -67,6 +67,8 @@ Measured on an Apple M5 Pro CPU running the native Rust `bastiond` binary with t
 
 ## Quickstart
 
+For a step-by-step native setup (ONNX Runtime install, build, running as a macOS launchd service, API examples, evals and troubleshooting), see **[docs/README.md](./docs/README.md)**.
+
 ### 1. Download model weights
 
 ```bash
